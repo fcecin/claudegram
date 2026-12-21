@@ -23,7 +23,8 @@ def test_spawn_values_come_from_config_or_code_defaults():
     assert naked.controller.forced_model is None       # no model configured
     assert naked.compute is None                        # inherit => best at read time
     sno = bot.Session("sno")
-    assert sno.controller.forced_model == "haiku"       # from config
+    assert sno.controller.forced_model is not None      # resolved from metamodel tier 'fast'
+    assert sno.controller.effort == "medium"            # from config
 
 
 async def test_runtime_transcribe_is_per_bot_and_not_persisted(tmp_path=None):

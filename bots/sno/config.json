@@ -1,7 +1,7 @@
 {
   "icon": "⚪",
   "aliases": ["snow", "snoh", "snoo", "snou", "snoe"],
-  "model": "haiku",
+  "model": "fast",
   "transcribe": "fast",
   "effort": "medium",
   "voice": {

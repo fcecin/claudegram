@@ -44,7 +44,7 @@ def test_nyx_is_a_mute_image_bot():
     assert (home / "tools" / "send").is_file()
     assert "tools/send" in (home / "main.md").read_text()
     cfg = bot.bot_config("nyx")
-    assert cfg["model"] == "opus" and cfg["effort"] == "max" and cfg["voiceback"] is False
+    assert cfg["model"] == "heavy" and cfg["effort"] == "max" and cfg["voiceback"] is False
 
 
 async def test_voiceback_opt_out_config():

@@ -58,21 +58,73 @@ log = logging.getLogger("claudegram")
 # ---------------------------------------------------------------------------
 
 HARNESS_META = {
+    "agy": {"display": "Agy", "provider": "Google", "cli": "agy"},
     "claude": {"display": "Claude", "provider": "Anthropic", "cli": "claude"},
-    "codex": {"display": "Codex", "provider": "Codex", "cli": "codex"},
-    "agy": {"display": "Agy", "provider": "Antigravity", "cli": "agy"},
+    "codex": {"display": "Codex", "provider": "OpenAI", "cli": "codex"},
     "dsk": {"display": "DeepSeek", "provider": "DeepSeek", "cli": "dsh"},
 }
 
+# Default provider/harness precedence when resolving provider-agnostic metamodel
+# tiers or picking an unpinned install's default harness:
+#   Google (agy) -> Anthropic (claude) -> OpenAI (codex) -> DeepSeek (dsk).
+DEFAULT_HARNESS_PRECEDENCE: tuple[str, ...] = ("agy", "claude", "codex", "dsk")
+
 HARNESS_ALIASES = {
-    "claude": "claude",
-    "codex": "codex",
-    "openai": "codex",
     "agy": "agy",
     "antigravity": "agy",
+    "google": "agy",
+    "gemini": "agy",
+    "claude": "claude",
+    "anthropic": "claude",
+    "codex": "codex",
+    "openai": "codex",
     "dsk": "dsk",
     "dsh": "dsk",
     "deepseek": "dsk",
+}
+
+# Provider-agnostic metamodel capability tiers. Personas and users can request
+# `heavy`, `mid`, or `fast` (or a natural synonym) without pinning a provider;
+# claudegram maps the tier to the highest-precedence available harness on this
+# machine that offers it.
+METAMODEL_TIERS: tuple[str, ...] = ("heavy", "mid", "fast")
+
+METAMODEL_TIER_ALIASES: dict[str, str] = {
+    "heavy": "heavy",
+    "flagship": "heavy",
+    "large": "heavy",
+    "frontier": "heavy",
+    "best": "heavy",
+    "smart": "heavy",
+    "top": "heavy",
+    "mid": "mid",
+    "balanced": "mid",
+    "standard": "mid",
+    "workhorse": "mid",
+    "fast": "fast",
+    "light": "fast",
+    "small": "fast",
+    "mini": "fast",
+    "quick": "fast",
+    "cheap": "fast",
+}
+
+# Default effort used when resolving effort-suffixed models (Agy) for a tier
+# without an explicit per-bot effort setting.
+METAMODEL_DEFAULT_EFFORT: dict[str, str] = {
+    "heavy": "xhigh",
+    "mid": "high",
+    "fast": "low",
+}
+
+# Nominal (tier -> family/model) per harness. Effort-suffixed harnesses (Agy)
+# align the family with the bot's effort or METAMODEL_DEFAULT_EFFORT[tier];
+# Codex resolves families dynamically to the latest slug in models_cache.json.
+_TIER_HARNESS_FAMILIES: dict[str, dict[str, str]] = {
+    "agy": {"heavy": "neon", "mid": "carbon", "fast": "hydrogen"},
+    "claude": {"heavy": "opus", "mid": "sonnet", "fast": "haiku"},
+    "codex": {"heavy": "astra", "mid": "sol", "fast": "luna"},
+    "dsk": {"heavy": "deepseek-v4-pro", "mid": "deepseek-v4-pro", "fast": "deepseek-flash"},
 }
 
 CODEX_VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
@@ -499,26 +551,316 @@ def dsk_clamp_effort(effort: str | None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Provider availability, precedence, and metamodel tier resolution
+# ---------------------------------------------------------------------------
+
+def normalize_harness_precedence(raw=None) -> tuple[str, ...]:
+    """Canonicalize an optional precedence list/string (e.g. from instance.json
+    `harness_precedence`) into an ordered tuple covering every known harness."""
+    items: list[str] = []
+    if isinstance(raw, str):
+        tokens = [t.strip() for t in re.split(r"[,>\s]+", raw) if t.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = [str(t).strip() for t in raw if str(t).strip()]
+    else:
+        tokens = []
+    for tok in tokens:
+        h = canonical_harness(tok)
+        if h and h not in items:
+            items.append(h)
+    for h in DEFAULT_HARNESS_PRECEDENCE:
+        if h not in items:
+            items.append(h)
+    return tuple(items)
+
+
+def _bundled_claude_exists() -> bool:
+    """True if claude_agent_sdk ships an executable bundled `claude` binary."""
+    try:
+        import claude_agent_sdk
+        bundled = Path(claude_agent_sdk.__file__).resolve().parent / "_bundled" / "claude"
+        return bundled.is_file() and os.access(bundled, os.X_OK)
+    except Exception:
+        return False
+
+
+def _claude_has_oauth_creds() -> bool:
+    """True when Claude Code OAuth subscription credentials are present on disk.
+    (claudegram strips ANTHROPIC_API_KEY and enforces OAuth subscription auth.)"""
+    cfg_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    if (cfg_dir / ".credentials.json").is_file():
+        return True
+    claude_json = Path.home() / ".claude.json"
+    try:
+        if claude_json.is_file():
+            data = json.loads(claude_json.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("oauthAccount"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def harness_available(harness: str) -> bool:
+    """Fast, offline local probe: True when a harness CLI is installed AND has
+    local login/credential state on this machine (no subprocesses spawned)."""
+    h = canonical_harness(harness)
+    if not h:
+        return False
+    home = Path.home()
+    if h == "agy":
+        if resolve_binary("agy") is None:
+            return False
+        return bool(
+            (home / ".gemini" / "antigravity-cli").is_dir()
+            or (home / ".gemini" / "config" / "config.json").is_file()
+            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+        )
+    if h == "claude":
+        if resolve_binary("claude") is None and not _bundled_claude_exists():
+            return False
+        return _claude_has_oauth_creds()
+    if h == "codex":
+        if resolve_binary("codex") is None:
+            return False
+        codex_home = Path(os.environ.get("CODEX_HOME") or (home / ".codex"))
+        return bool(
+            (codex_home / "auth.json").is_file()
+            or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("CODEX_API_KEY")
+        )
+    if h == "dsk":
+        if resolve_binary("dsh") is None:
+            return False
+        return bool(
+            (home / ".dsh" / ".credentials.yaml").is_file()
+            or os.environ.get("DEEPSEEK_API_KEY")
+        )
+    return False
+
+
+def available_harnesses(precedence=None) -> list[str]:
+    """Installed & configured harnesses on this machine, in precedence order."""
+    return [h for h in normalize_harness_precedence(precedence) if harness_available(h)]
+
+
+def preferred_harness(precedence=None, *, available: list[str] | tuple[str, ...] | None = None) -> str:
+    """Highest-precedence harness available on this machine (falls back to the
+    first harness in `precedence` when none are detected)."""
+    prec = normalize_harness_precedence(precedence)
+    if available is not None:
+        avail_set = {canonical_harness(a) for a in available if canonical_harness(a)}
+        for h in prec:
+            if h in avail_set:
+                return h
+        return prec[0]
+    for h in prec:
+        if harness_available(h):
+            return h
+    return prec[0]
+
+
+def canonical_tier(name: str | None) -> str | None:
+    """Normalize a metamodel tier name or synonym (e.g. `heavy`, `flagship`,
+    `tier:mid`, `fast`, `light`) to `heavy` | `mid` | `fast`, or `None`."""
+    if not name:
+        return None
+    low = name.strip().strip(" .!?,;:").lower()
+    if low.startswith("tier:"):
+        low = low[5:].strip()
+    elif low.startswith("tier "):
+        low = low[5:].strip()
+    return METAMODEL_TIER_ALIASES.get(low)
+
+
+def _agy_live_has_family(family: str) -> bool:
+    """True when the cached live `agy models` list contains at least one model
+    for `family` (e.g. `neon`, `carbon`, `hydrogen`). Returns True while cold so
+    startup never blocks or wrongly skips Agy before `agy models` runs."""
+    cached = _agy_cache.get("models")
+    if not cached:
+        return True
+    fam = family.strip().lower()
+    for mid, _ in cached:
+        base, suf = _split_agy_effort_suffix(mid)
+        if suf and (base.endswith(f"-{fam}") or base == fam):
+            return True
+    return False
+
+
+def _codex_cache_has_family(family: str) -> bool:
+    """True when ~/.codex/models_cache.json is cold or contains a model of `family`."""
+    models = discover_codex_models()
+    if not models:
+        return True
+    suffix = f"-{family.strip().lower()}"
+    return any(m.get("slug", "").lower().endswith(suffix) for m in models)
+
+
+def tier_model_for_harness(
+    tier: str,
+    harness: str,
+    *,
+    effort: str | None = None,
+    require_in_catalog: bool = False,
+) -> str | None:
+    """Map `(tier, harness, effort)` to a concrete model id for `harness`.
+    When `require_in_catalog=True`, returns `None` if a populated live/local
+    catalog proves this harness/account does not offer that tier's family (e.g.
+    a free-tier Agy account that only lists Hydrogen, not Neon/Carbon)."""
+    t = canonical_tier(tier)
+    h = canonical_harness(harness)
+    if not t or not h:
+        return None
+    fam = _TIER_HARNESS_FAMILIES.get(h, {}).get(t)
+    if not fam:
+        return None
+    if h == "agy":
+        if require_in_catalog and not _agy_live_has_family(fam):
+            return None
+        eff = effort or METAMODEL_DEFAULT_EFFORT[t]
+        aligned, _ = agy_align_model_effort(fam, eff, prefer_model_suffix=False)
+        return aligned or fam
+    if h == "claude":
+        return fam
+    if h == "codex":
+        if require_in_catalog and not _codex_cache_has_family(fam):
+            return None
+        return codex_family_latest(fam)
+    if h == "dsk":
+        return fam
+    return fam
+
+
+def resolve_metamodel(
+    tier: str,
+    *,
+    precedence=None,
+    available: list[str] | tuple[str, ...] | None = None,
+    tier_map: dict | None = None,
+    effort: str | None = None,
+) -> tuple[str, str | None]:
+    """Resolve a provider-agnostic metamodel tier (`heavy` | `mid` | `fast`) to
+    `(harness, concrete_model)` for THIS machine using provider precedence
+    (default: Google -> Anthropic -> OpenAI -> DeepSeek) and live availability.
+
+    Optional `tier_map` (from `instance.json`) can pin individual tiers to a
+    concrete model or `<harness>:<model|tier>` (e.g. `{"fast": "dsk:flash"}`).
+    """
+    t = canonical_tier(tier)
+    if not t:
+        raise ValueError(f"Unknown metamodel tier: {tier!r}")
+
+    # Optional per-install explicit tier override (reject bare-tier cycles).
+    if isinstance(tier_map, dict):
+        override = tier_map.get(t)
+        if isinstance(override, str) and override.strip():
+            if canonical_tier(override) is None:
+                parsed = resolve_model_spec(
+                    override,
+                    precedence=precedence,
+                    available=available,
+                    effort=effort,
+                    _allow_tier_map=False,
+                )
+                if parsed is not None:
+                    return parsed
+
+    prec = normalize_harness_precedence(precedence)
+    if available is not None:
+        avail_set = {canonical_harness(a) for a in available if canonical_harness(a)}
+        candidates = [h for h in prec if h in avail_set]
+    else:
+        candidates = [h for h in prec if harness_available(h)]
+    if not candidates:
+        candidates = [prec[0]]
+
+    # Pass 1: honor live catalog availability (e.g. free Agy account with only
+    # Hydrogen falls through to Claude/Codex for `heavy`/`mid`, keeps Agy for `fast`).
+    for h in candidates:
+        m = tier_model_for_harness(t, h, effort=effort, require_in_catalog=True)
+        if m is not None:
+            return h, m
+
+    # Pass 2: nominal fallback on top available harness.
+    h0 = candidates[0]
+    return h0, tier_model_for_harness(t, h0, effort=effort, require_in_catalog=False)
+
+
+def format_metamodel_section(
+    *,
+    precedence=None,
+    available: list[str] | tuple[str, ...] | None = None,
+    tier_map: dict | None = None,
+) -> list[str]:
+    """Compact Telegram-friendly summary of metamodel tier routing on this machine."""
+    prec = normalize_harness_precedence(precedence)
+    if available is not None:
+        avail_set = {canonical_harness(a) for a in available if canonical_harness(a)}
+    else:
+        avail_set = {h for h in prec if harness_available(h)}
+    chain = " > ".join(f"{h} {'✓' if h in avail_set else '✗'}" for h in prec)
+    lines = [
+        f"• Metamodel tiers ({chain}):",
+    ]
+    for t in METAMODEL_TIERS:
+        h, m = resolve_metamodel(
+            t, precedence=prec, available=list(avail_set), tier_map=tier_map
+        )
+        lines.append(f"  {t} → {harness_display(h)} / {m or 'default'}")
+    lines.append("  aliases: heavy (flagship/large/best), mid (balanced/standard), fast (light/small/quick)")
+    lines.append("  per-harness: <harness>:heavy|mid|fast")
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # Unified model/harness specification parser
 # ---------------------------------------------------------------------------
 
 def resolve_model_spec(
     raw: str,
     *,
-    default_harness: str = "claude",
+    default_harness: str | None = None,
     claude_ids: set[str] | None = None,
+    precedence=None,
+    available: list[str] | tuple[str, ...] | None = None,
+    tier_map: dict | None = None,
+    effort: str | None = None,
+    _allow_tier_map: bool = True,
 ) -> tuple[str, str | None] | None:
     """Resolve a user or config model string into `(harness, model)` — where
-    `model=None` means "use that harness's default model" — or `None` if unknown."""
+    `model=None` means "use that harness's default model" — or `None` if unknown.
+
+    Accepts metamodel tiers (`heavy`, `mid`, `fast`, `tier:heavy`, `codex:fast`),
+    bare harness names (`agy`, `claude`, `codex`, `dsk`), `<harness>:<model>`,
+    and concrete model aliases/IDs across all four harnesses.
+    """
     s = (raw or "").strip().strip(" .!?,;:")
     if not s:
         return None
     low = s.lower()
 
     if low in MODEL_RESET:
-        return default_harness, None
+        target_h = canonical_harness(default_harness) if default_harness else preferred_harness(
+            precedence, available=available
+        )
+        return target_h or "claude", None
 
-    # 1. Explicit "<harness>:<model>" or "<harness> <model>"
+    # 1. Explicit "tier:<tier>" / "tier <tier>"
+    if low.startswith(("tier:", "tier ")):
+        t = canonical_tier(low)
+        if t is not None:
+            return resolve_metamodel(
+                t,
+                precedence=precedence,
+                available=available,
+                tier_map=(tier_map if _allow_tier_map else None),
+                effort=effort,
+            )
+        return None
+
+    # 2. Explicit "<harness>:<model|tier>" or "<harness> <model|tier>"
     m_pref = re.match(r"^([a-z0-9_-]+)\s*[:\s]\s*(.+)$", low)
     if m_pref:
         h = canonical_harness(m_pref.group(1))
@@ -526,18 +868,29 @@ def resolve_model_spec(
             sub = m_pref.group(2).strip()
             if not sub or sub in MODEL_RESET:
                 return h, None
-            return _resolve_within_harness(h, sub)
+            return _resolve_within_harness(h, sub, effort=effort)
 
-    # 2. Bare harness name -> switch to that harness's default model
+    # 3. Bare harness name -> switch to that harness's default model
     bare_h = canonical_harness(low)
     if bare_h is not None:
         return bare_h, None
 
-    # 3. Claude aliases
+    # 4. Bare metamodel tier (`heavy`, `mid`, `fast`, and synonyms)
+    bare_tier = canonical_tier(low)
+    if bare_tier is not None:
+        return resolve_metamodel(
+            bare_tier,
+            precedence=precedence,
+            available=available,
+            tier_map=(tier_map if _allow_tier_map else None),
+            effort=effort,
+        )
+
+    # 5. Claude aliases
     if low in CLAUDE_MODELS:
         return "claude", low
 
-    # 4. Agy aliases & exact ids (suffixed claude-*-high from `agy models` routes to agy)
+    # 6. Agy aliases & exact ids (suffixed claude-*-high from `agy models` routes to agy)
     agy_ids = agy_model_ids()
     if low in AGY_EFFORT_FAMILIES:
         return "agy", low
@@ -553,17 +906,17 @@ def resolve_model_spec(
     if low.startswith("gemini-"):
         return "agy", low
 
-    # 5. Claude concrete ids
+    # 7. Claude concrete ids
     if low.startswith("claude-"):
         return "claude", low
 
-    # 6. Codex aliases & concrete ids
+    # 8. Codex aliases & concrete ids
     if low in CODEX_FAMILY_ALIASES:
         return "codex", codex_family_latest(low)
     if low in codex_all_slugs() or re.match(r"^(?:gpt-|o[134](?:-|$)|codex-)", low):
         return "codex", low
 
-    # 7. DeepSeek aliases & concrete ids
+    # 9. DeepSeek aliases & concrete ids
     if low in ("deepseek-flash", "dsk-flash", "dsh-flash"):
         return "dsk", "deepseek-flash"
     if low in ("deepseek-v4-pro", "deepseek-pro", "dsk-pro", "dsh-pro", "v4-pro"):
@@ -574,11 +927,19 @@ def resolve_model_spec(
     return None
 
 
-def _resolve_within_harness(harness: str, sub: str) -> tuple[str, str | None] | None:
-    """Resolve `<model>` when the user explicitly prefixed `<harness>:` or `<harness> `."""
+def _resolve_within_harness(
+    harness: str,
+    sub: str,
+    *,
+    effort: str | None = None,
+) -> tuple[str, str | None] | None:
+    """Resolve `<model|tier>` when the user explicitly prefixed `<harness>:` or `<harness> `."""
     sub = sub.strip().lower()
     if sub in MODEL_RESET:
         return harness, None
+    t = canonical_tier(sub)
+    if t is not None:
+        return harness, tier_model_for_harness(t, harness, effort=effort)
     if harness == "claude":
         if sub in CLAUDE_MODELS or sub.startswith("claude-"):
             return "claude", sub
@@ -1552,11 +1913,12 @@ class AgyController(_SubprocessHarnessController):
             self.model = None
             self._prefer_model_suffix = False
             if self.forced_model and _split_agy_effort_suffix(self.forced_model)[1] is not None:
-                aligned, _ = agy_align_model_effort(
+                aligned, aligned_eff = agy_align_model_effort(
                     self.forced_model, level, prefer_model_suffix=False
                 )
                 if aligned:
                     self.forced_model = aligned
+                    self.effort = aligned_eff
         return True
 
     def _new_turn_state(self) -> dict:

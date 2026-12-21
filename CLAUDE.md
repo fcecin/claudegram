@@ -332,12 +332,24 @@ never changes across switches, lazily holding one backend driver per harness:
   stdin `-`), passing a per-turn `--patch` YAML that sets `agent-default-model` (`deepseek-flash`
   / `deepseek-v4-pro`, effort clamped to `low|high|max`) and enables `credentials` so
   `~/.dsh/.credentials.yaml` works even under GNOME autostart without `~/.bashrc`.
+- **Metamodel tiers & provider precedence (`heavy` / `mid` / `fast`):** Personas in
+  `bots/*/config.json` specify provider-agnostic capability tiers (`heavy`, `mid`, `fast`) rather
+  than hardcoding a vendor (`opus`/`sonnet`/`haiku`). `resolve_metamodel()` probes which harnesses
+  are installed and signed in on THIS machine (`harness_available()` — fast local binary + creds
+  check, no subprocesses) and resolves each tier against `DEFAULT_HARNESS_PRECEDENCE = ("agy",
+  "claude", "codex", "dsk")` (Google → Anthropic → OpenAI → DeepSeek):
+  - `agy`: `heavy` → `gemini-4-neon-<effort>` (default `xhigh`), `mid` → `gemini-4-carbon-<effort>` (default `high`), `fast` → `gemini-4-hydrogen-<effort>` (default `low`). If live `agy models` lacks a tier's family (e.g. free account with Hydrogen only), `heavy`/`mid` fall through to the next available harness while `fast` stays on Agy.
+  - `claude`: `heavy` → `opus`, `mid` → `sonnet`, `fast` → `haiku`.
+  - `codex`: `heavy` → latest `astra`, `mid` → latest `sol`, `fast` → latest `luna`.
+  - `dsk`: `heavy` / `mid` → `deepseek-v4-pro`, `fast` → `deepseek-flash`.
+  Users can also request `bot model heavy|mid|fast`, `<harness>:heavy|mid|fast`, or override
+  `"harness_precedence"` and `"tier_map"` in `instance.json`.
 - **Per-(bot, harness) sessions:** `claude` keeps `session.id` / `session.<bot>.id`; non-Claude
   harnesses persist in `session.<bot>.<harness>.id`, so switching Claude → Codex → Claude
   preserves every conversation independently. Bots can also pin `"harness"` and/or `"model"` in
-  `bots/<name>/config.json` (the harness is inferred automatically from non-Claude model names),
-  and `instance.json` accepts `"default_model"` / `"default_effort"` to set the per-install
-  default for unforced bots and `bot model default`.
+  `bots/<name>/config.json` (either a metamodel tier or a concrete model name), and `instance.json`
+  accepts `"default_model"` / `"default_effort"` / `"harness_precedence"` / `"tier_map"`. When
+  `default_model` is unset, unforced bots pick `preferred_harness()` on this machine.
 - **Binary & PATH hygiene:** `resolve_binary` locates CLIs in `~/.local/bin` and
   `~/.nvm/versions/node/*/bin` even under GNOME autostart, and `sigkill_claude_subtree()`
   sweeps stray `claude`/`codex`/`agy`/`dsh` CLI children on panic lock without touching helpers.

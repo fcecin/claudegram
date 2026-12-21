@@ -1,7 +1,7 @@
 {
   "icon": "🔴",
   "aliases": ["maks", "mac", "mocks", "maxx", "mx"],
-  "model": "opus",
+  "model": "heavy",
   "effort": "max",
   "voice": { "name": "bm_fable" }
 }

@@ -1,7 +1,7 @@
 {
   "icon": "🟡",
   "aliases": ["illy", "ili", "ilie", "ilee", "eely", "ealy", "ellie", "elle", "elly", "eli"],
-  "model": "sonnet",
+  "model": "mid",
   "transcribe": "fast",
   "effort": "high",
   "voice": {

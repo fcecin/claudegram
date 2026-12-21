@@ -1,7 +1,7 @@
 {
   "icon": "🟣",
   "aliases": ["avah", "arva", "ahva", "aava"],
-  "model": "opus",
+  "model": "heavy",
   "effort": "max",
   "transcribe": "best",
   "voice": {

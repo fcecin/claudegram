@@ -156,8 +156,8 @@ itself and is **never sent to the active agent**. Short unrecognized ones reply
 | `bot lock` | PANIC: kill **every** active session (plus any stray CLI child) **and** lock the bridge — unlock only at the machine |
 | `bot sleep` | pause **all Telegram input** (active sessions keep running); wake only at the machine |
 | `bot effort [level]` | show, or set, reasoning effort: `low\|medium\|high\|xhigh\|max` (Codex also supports `ultra\|persistent`) |
-| `bot model [name]` | show, or switch, model and harness: Claude (`opus\|sonnet\|haiku\|fable`), Codex (`codex\|astra\|sol\|terra\|luna\|gpt-*`), Agy (`agy\|neon\|carbon\|helium\|hydrogen\|orchestrator\|agy:claude-*`), DeepSeek (`dsk\|deepseek\|deepseek-flash\|deepseek-v4-pro`), `harness:model`, or `default` |
-| `bot list models` | list selectable models across Claude, Codex, Agy, and DeepSeek |
+| `bot model [name]` | show, or switch, metamodel tier (`heavy\|mid\|fast` — auto-routed by provider precedence: Google → Anthropic → OpenAI → DeepSeek), harness (`agy\|claude\|codex\|dsk`), concrete model (`neon\|carbon\|hydrogen\|opus\|sonnet\|haiku\|astra\|sol\|luna\|deepseek-*`), `<harness>:<model\|tier>`, or `default` |
+| `bot list models` | list metamodel tier routing and selectable models across Agy, Claude, Codex, and DeepSeek |
 | `bot cwd [path]` | show, or switch, the active bot's working directory (Claude migrates the session; Codex/DeepSeek start fresh in the new dir) |
 | `bot context` | detailed context-window usage breakdown |
 | `bot logs [n]` | last n bridge log lines |
@@ -212,8 +212,10 @@ environment**, which leaks between installs). The token is the one exception: it
 | `allowed_user_ids` | `[]` | list of Telegram ids. **First = MASTER** (gets all notifications, must `/start` the bot); the rest are GUESTS. `[]` = answers anyone |
 | `name` / `glyph` / `color` | dir-derived | tray identity for a named copy |
 | `default_bot` | `claude` | which persona loads on startup |
-| `default_model` | unset | optional per-install default model/harness for unforced bots and `bot model default` (e.g. `"gemini-4-neon-xhigh"`, `"gpt-6.3-astra"`, `"deepseek-v4-pro"`) |
+| `default_model` | unset | optional per-install default model/tier/harness for unforced bots and `bot model default` (e.g. `"heavy"`, `"gemini-4-neon-xhigh"`, `"gpt-6.3-astra"`, `"deepseek-v4-pro"`). When unset, picks the highest-precedence available harness on this machine |
 | `default_effort` | unset | optional per-install default reasoning effort (e.g. `"xhigh"`) |
+| `harness_precedence` | `["agy","claude","codex","dsk"]` | optional provider precedence order for metamodel tier resolution (Google → Anthropic → OpenAI → DeepSeek) |
+| `tier_map` | `{}` | optional per-tier overrides (e.g. `{"fast": "dsk:flash"}`) |
 | `whisper` | `{}` | optional `{"model":"large-v3","compute_type":"float32","language":null,"device":"cpu"}` |
 
 Per-bot model/effort/transcribe live in `bots/<name>/config.json`. Transcription quality also

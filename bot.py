@@ -73,11 +73,15 @@ from harness_drivers import (
     agy_align_model_effort,
     agy_cache_stale,
     canonical_harness,
+    canonical_tier,
     default_model_for_harness,
+    format_metamodel_section,
     format_non_claude_model_sections,
     harness_cli,
     harness_display,
     harness_provider,
+    normalize_harness_precedence,
+    preferred_harness,
     refresh_agy_models,
     resolve_binary,
     resolve_model_spec,
@@ -322,16 +326,37 @@ def ensure_default_bot() -> None:
 MODEL_ALIASES = {}
 
 
+def instance_harness_precedence() -> tuple[str, ...]:
+    """Ordered provider/harness precedence from instance.json `harness_precedence`
+    (or `provider_precedence`), defaulting to Google -> Anthropic -> OpenAI -> DeepSeek."""
+    raw = INSTANCE.get("harness_precedence") or INSTANCE.get("provider_precedence")
+    return normalize_harness_precedence(raw)
+
+
+def instance_tier_map() -> dict[str, str]:
+    """Optional per-tier overrides from instance.json `tier_map`
+    (e.g. `{"fast": "dsk:flash"}`)."""
+    raw = INSTANCE.get("tier_map")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
 def instance_default_model() -> tuple[str, str | None]:
     """Per-install default `(harness, model)` from instance.json `default_model`
-    (e.g. `"gemini-4-neon-xhigh"` -> `("agy", "gemini-4-neon-xhigh")`), falling back
-    to `("claude", None)` when unset or unrecognized."""
+    (accepts concrete models like `"gemini-4-neon-xhigh"` or metamodel tiers like
+    `"heavy"`), falling back to `(preferred_harness(), None)` on this machine."""
+    prec = instance_harness_precedence()
+    tmap = instance_tier_map()
     raw = str(INSTANCE.get("default_model") or "").strip()
     if raw:
-        parsed = resolve_model_spec(raw)
+        parsed = resolve_model_spec(
+            raw,
+            precedence=prec,
+            tier_map=tmap,
+            effort=instance_default_effort(),
+        )
         if parsed is not None:
             return parsed
-    return "claude", None
+    return preferred_harness(prec), None
 
 
 def instance_default_effort() -> str | None:
@@ -355,17 +380,35 @@ class Session:
         # `bot transcribe` overrides this in-memory (process-lived); never persisted.
         self.compute = TRANSCRIBE_PRESETS.get((self.config.get("transcribe") or "").lower())
         sf, cf = _session_files(name)
+        prec = instance_harness_precedence()
+        tmap = instance_tier_map()
+        init_effort = self.config.get("effort") or instance_default_effort()
         inst_harness, inst_model = instance_default_model()
         cfg_harness = canonical_harness(self.config.get("harness"))
         raw_model = self.config.get("model")
         model = MODEL_ALIASES.get(raw_model, raw_model)
         if model and not cfg_harness:
-            parsed = resolve_model_spec(str(model))
+            parsed = resolve_model_spec(
+                str(model),
+                precedence=prec,
+                tier_map=tmap,
+                effort=init_effort,
+            )
             init_harness, init_model = parsed if parsed is not None else ("claude", model)
         elif model and cfg_harness:
-            # Avoid double-prefixing when config already says `codex:gpt-6.3-astra`.
-            spec = str(model) if ":" in str(model) else f"{cfg_harness}:{model}"
-            parsed = resolve_model_spec(spec)
+            # Avoid double-prefixing concrete `<harness>:<model>`, while still pinning
+            # `tier:<name>` onto the bot's explicit `cfg_harness`.
+            t_only = canonical_tier(str(model))
+            if t_only is not None:
+                spec = f"{cfg_harness}:{t_only}"
+            else:
+                spec = str(model) if ":" in str(model) else f"{cfg_harness}:{model}"
+            parsed = resolve_model_spec(
+                spec,
+                precedence=prec,
+                tier_map=tmap,
+                effort=init_effort,
+            )
             init_harness = cfg_harness
             init_model = parsed[1] if parsed is not None else model
         elif cfg_harness:
@@ -376,7 +419,6 @@ class Session:
         # explicit bot-level `harness` keeps that harness unforced; otherwise follow instance.json.
         reset_harness = cfg_harness or inst_harness
         reset_model = None if cfg_harness else inst_model
-        init_effort = self.config.get("effort") or instance_default_effort()
         self.controller = MultiHarnessController(
             str(WORK), sf, cf,
             bot_name=name,
@@ -926,7 +968,7 @@ def selfconfig_preamble(bot_name: str | None) -> str:
     )
     return (
         f"[self-config, when asked or to manage yourself: `{HERE / 'cg-cmd'}{as_flag} <cmd>` — "
-        "effort low|medium|high|xhigh|max · model <name|default> (claude/codex/agy/dsk; 'model list') · "
+        "effort low|medium|high|xhigh|max · model <tier|name|default> (heavy/mid/fast or agy/claude/codex/dsk; 'model list') · "
         "voice on|off · transcribe best|good|fast · cwd <path> · "
         "boink on|off (bare-poke backstop on every stop) · park (you're done; end-state idle) · status; "
         "effect next turn. Deliver a file to the user's phone: "
@@ -2781,7 +2823,7 @@ BOT_HELP = (
     "• bot lock — PANIC: kill EVERY agent session AND lock the bridge (unlock at the machine)\n"
     "• bot sleep — pause Telegram input (active sessions keep running); wake at the machine\n"
     "• bot effort [level] — show/set reasoning effort (low|medium|high|xhigh|max; codex: +ultra|persistent)\n"
-    "• bot model [name] — show/set model & harness (claude/codex/agy/dsk, alias, full id, or default)\n"
+    "• bot model [name] — show/set model, tier (heavy|mid|fast), or harness (agy/claude/codex/dsk, alias, full id, or default)\n"
     "• bot list models — list selectable models across Claude, Codex, Agy, and DeepSeek\n"
     "• bot cwd [path] — show/set THIS bot's working directory (each bot is independent)\n"
     "• bot transcribe [best|good|fast] — show/set voice transcription quality\n"
@@ -2943,8 +2985,12 @@ def _installed_model_ids() -> list[str]:
 
 def _format_model_list() -> str:
     fams = ("opus", "sonnet", "haiku", "fable")
-    lines = [
-        "🧠 Selectable models",
+    lines = ["🧠 Selectable models", ""]
+    lines += format_metamodel_section(
+        precedence=instance_harness_precedence(),
+        tier_map=instance_tier_map(),
+    )
+    lines += [
         "",
         "• Claude (claude):",
         "  aliases: " + "  ".join(fams) + "  opusplan",
@@ -2958,9 +3004,9 @@ def _format_model_list() -> str:
     lines += format_non_claude_model_sections()
     lines += [
         "",
-        "Set with: bot model <alias|full-name|harness:model>",
-        "(e.g. bot model opus, bot model codex, bot model astra, bot model agy, "
-        "bot model neon, bot model dsk, bot model deepseek-v4-pro, bot model default)",
+        "Set with: bot model <tier|alias|full-name|harness:model>",
+        "(e.g. bot model heavy, bot model mid, bot model fast, bot model neon, "
+        "bot model opus, bot model astra, bot model deepseek-v4-pro, bot model default)",
     ]
     return "\n".join(lines)
 
@@ -3165,8 +3211,8 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
         log.info("bot command: model %r", raw)
         if not raw:
             await reply(f"🧠 Model: {_model_label(ctrl)}\n"
-                        "Set with: bot model <name|harness:model|default> "
-                        "(e.g. opus, codex, astra, agy, neon, dsk, deepseek-v4-pro; "
+                        "Set with: bot model <tier|name|harness:model|default> "
+                        "(e.g. heavy, mid, fast, neon, opus, astra, deepseek-v4-pro; "
                         "'bot list models' for full list)")
         else:
             name = raw.lower()
@@ -3182,10 +3228,13 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
                 warn = f"\n⚠️ Heads-up: `{cli_bin}` CLI was not found on PATH." if (cli_bin and resolve_binary(cli_bin) is None) else ""
                 await reply(f"🧠 Model → {_model_label(ctrl)} (applies going forward).{warn}")
             else:
+                picked_tier = canonical_tier(raw)
                 resolved = resolve_model_spec(
                     raw,
                     default_harness=default_h,
                     claude_ids=set(_installed_model_ids()),
+                    precedence=instance_harness_precedence(),
+                    tier_map=instance_tier_map(),
                 )
                 if resolved is not None:
                     target_h, target_m = resolved
@@ -3194,11 +3243,12 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
                     await _set_controller_model(ctrl, target_m, harness=target_h)
                     cli_bin = harness_cli(target_h) if target_h != "claude" else None
                     warn = f"\n⚠️ Heads-up: `{cli_bin}` CLI was not found on PATH." if (cli_bin and resolve_binary(cli_bin) is None) else ""
-                    await reply(f"🧠 Model set to: {_model_label(ctrl)} (applies going forward).{warn}")
+                    tier_note = f"tier: {picked_tier}; " if picked_tier else ""
+                    await reply(f"🧠 Model set to: {_model_label(ctrl)} ({tier_note}applies going forward).{warn}")
                 else:
                     await reply(
-                        f'🧠 Unknown model "{raw}". Try: opus, sonnet, haiku, fable, '
-                        "codex, astra, agy, neon, dsk, deepseek-v4-pro, default, "
+                        f'🧠 Unknown model "{raw}". Try: heavy, mid, fast, neon, opus, '
+                        "sonnet, haiku, codex, astra, agy, dsk, deepseek-v4-pro, default, "
                         "or 'bot list models'."
                     )
         return True

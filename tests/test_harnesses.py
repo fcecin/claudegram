@@ -487,18 +487,22 @@ async def test_bot_commands_switch_harnesses_effort_list_and_compact():
     assert await bot.maybe_handle_bot_command(_ctx(fb_st), 1, None, "bot status")
     assert any("🤖 DeepSeek:" in s and "dsk: deepseek-v4-pro" in s for s in fb_st.sent), fb_st.sent
 
-    # Reset back to default -> Claude, where `ultra` effort is rejected.
+    # Reset back to default -> restores default_harness; switching to Claude rejects `ultra` effort.
     fb_rst = FakeBot()
     assert await bot.maybe_handle_bot_command(_ctx(fb_rst), 1, None, "bot model default")
+    assert bot.controller.harness == bot.controller.default_harness
+    assert await bot.maybe_handle_bot_command(_ctx(FakeBot()), 1, None, "bot model claude")
     assert bot.controller.harness == "claude"
     fb_bad_eff = FakeBot()
     assert await bot.maybe_handle_bot_command(_ctx(fb_bad_eff), 1, None, "bot effort ultra")
     assert any("Unknown effort" in s for s in fb_bad_eff.sent), fb_bad_eff.sent
+    assert await bot.maybe_handle_bot_command(_ctx(FakeBot()), 1, None, "bot model default")
 
-    # `bot list models` covers all 4 harnesses and fits in one Telegram message (<4096 chars).
+    # `bot list models` covers metamodel tiers + all 4 harnesses and fits in one Telegram message.
     ml = bot._format_model_list()
     assert len(ml) < 4096, len(ml)
-    for needle in ("Claude", "Codex", "Antigravity", "DeepSeek", "astra", "neon", "deepseek-v4-pro"):
+    for needle in ("Metamodel tiers", "heavy", "mid", "fast",
+                   "Claude", "Codex", "Antigravity", "DeepSeek", "astra", "neon", "deepseek-v4-pro"):
         assert needle in ml, needle
 
 
@@ -657,10 +661,21 @@ async def test_instance_default_model_and_effort_and_reset():
         assert s.controller.harness == "agy"
         assert s.controller.forced_model == "gemini-4-neon-xhigh"
 
-        # Bots that explicitly pin a model in config.json (e.g. sno -> haiku) keep their pin.
-        sno = bot.Session("sno")
-        assert sno.controller.harness == "claude"
-        assert sno.controller.forced_model == "haiku"
+        # Bots that declare a tier in config.json (e.g. sno -> fast/medium) keep their tier
+        # instead of being overridden by the install's default_model (neon-xhigh).
+        orig_avail = hd.harness_available
+        try:
+            hd.harness_available = lambda h: h in ("agy", "claude")
+            sno = bot.Session("sno")
+            assert sno.controller.harness == "agy"
+            assert sno.controller.forced_model == "gemini-4-hydrogen-medium"
+
+            hd.harness_available = lambda h: h == "claude"
+            sno_cl = bot.Session("sno")
+            assert sno_cl.controller.harness == "claude"
+            assert sno_cl.controller.forced_model == "haiku"
+        finally:
+            hd.harness_available = orig_avail
     finally:
         bot.INSTANCE = saved
 
@@ -715,3 +730,231 @@ async def test_user_facing_messages_reflect_active_harness_not_hardcoded_claude(
     assert "Claude, Codex, Agy, or DeepSeek" in bot.WELCOME
     assert "clears Claude's context" not in bot.BOT_HELP
     assert "sent to Claude" not in bot.BOT_HELP
+
+
+# ---------------------------------------------------------------------------
+# 5. Provider-agnostic metamodel tiers & machine precedence
+# ---------------------------------------------------------------------------
+
+def test_metamodel_precedence_across_machine_combinations():
+    # Default precedence: Google (agy) > Anthropic (claude) > OpenAI (codex) > DeepSeek (dsk).
+    assert hd.DEFAULT_HARNESS_PRECEDENCE == ("agy", "claude", "codex", "dsk")
+
+    # 1. Machine with all 4 providers -> Google (agy) wins every tier.
+    all4 = ["agy", "claude", "codex", "dsk"]
+    assert hd.resolve_metamodel("heavy", available=all4) == ("agy", "gemini-4-neon-xhigh")
+    assert hd.resolve_metamodel("mid", available=all4) == ("agy", "gemini-4-carbon-high")
+    assert hd.resolve_metamodel("fast", available=all4) == ("agy", "gemini-4-hydrogen-low")
+    assert hd.resolve_metamodel("fast", available=all4, effort="medium") == ("agy", "gemini-4-hydrogen-medium")
+    assert hd.resolve_metamodel("heavy", available=all4, effort="max") == ("agy", "gemini-4-neon-xhigh")
+
+    # 2. Machine with Claude + Codex (no Agy) -> Anthropic (claude) wins.
+    cl_cdx = ["claude", "codex"]
+    assert hd.resolve_metamodel("heavy", available=cl_cdx) == ("claude", "opus")
+    assert hd.resolve_metamodel("mid", available=cl_cdx) == ("claude", "sonnet")
+    assert hd.resolve_metamodel("fast", available=cl_cdx) == ("claude", "haiku")
+
+    # 3. Machine with Codex + DeepSeek (no Agy, no Claude) -> OpenAI (codex) wins.
+    cdx_dsk = ["codex", "dsk"]
+    h1, m1 = hd.resolve_metamodel("heavy", available=cdx_dsk)
+    h2, m2 = hd.resolve_metamodel("mid", available=cdx_dsk)
+    h3, m3 = hd.resolve_metamodel("fast", available=cdx_dsk)
+    assert h1 == "codex" and m1.endswith("-astra"), (h1, m1)
+    assert h2 == "codex" and m2.endswith("-sol"), (h2, m2)
+    assert h3 == "codex" and m3.endswith("-luna"), (h3, m3)
+
+    # 4. Machine with DeepSeek only -> DeepSeek (dsk) wins.
+    dsk_only = ["dsk"]
+    assert hd.resolve_metamodel("heavy", available=dsk_only) == ("dsk", "deepseek-v4-pro")
+    assert hd.resolve_metamodel("mid", available=dsk_only) == ("dsk", "deepseek-v4-pro")
+    assert hd.resolve_metamodel("fast", available=dsk_only) == ("dsk", "deepseek-flash")
+
+    # 5. Machine with Agy + DeepSeek (no Claude, no Codex) -> Google (agy) wins.
+    agy_dsk = ["agy", "dsk"]
+    assert hd.resolve_metamodel("heavy", available=agy_dsk) == ("agy", "gemini-4-neon-xhigh")
+    assert hd.resolve_metamodel("fast", available=agy_dsk) == ("agy", "gemini-4-hydrogen-low")
+
+    # 6. Empty machine (nothing installed) -> falls back safely to precedence[0].
+    assert hd.resolve_metamodel("heavy", available=[]) == ("agy", "gemini-4-neon-xhigh")
+    assert hd.resolve_metamodel("heavy", available=[], precedence=["claude", "codex"]) == ("claude", "opus")
+
+
+def test_metamodel_free_agy_catalog_falls_through_for_heavy_and_mid():
+    # Simulate a free-tier Agy account whose live `agy models` only exposes Hydrogen:
+    # `heavy` and `mid` fall through to the next available harness (Claude), while `fast` stays on Agy!
+    orig_models, orig_ts = hd._agy_cache["models"], hd._agy_cache["ts"]
+    hd._agy_cache["models"] = [
+        ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+        ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+        ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+    ]
+    hd._agy_cache["ts"] = 1.0
+    try:
+        avail = ["agy", "claude", "dsk"]
+        assert hd.resolve_metamodel("heavy", available=avail) == ("claude", "opus")
+        assert hd.resolve_metamodel("mid", available=avail) == ("claude", "sonnet")
+        assert hd.resolve_metamodel("fast", available=avail) == ("agy", "gemini-4-hydrogen-low")
+        assert hd.resolve_metamodel("fast", available=avail, effort="medium") == ("agy", "gemini-4-hydrogen-medium")
+
+        # Without Claude or Codex, heavy/mid fall through to DeepSeek while fast stays on Agy.
+        avail2 = ["agy", "dsk"]
+        assert hd.resolve_metamodel("heavy", available=avail2) == ("dsk", "deepseek-v4-pro")
+        assert hd.resolve_metamodel("fast", available=avail2) == ("agy", "gemini-4-hydrogen-low")
+    finally:
+        hd._agy_cache["models"] = orig_models
+        hd._agy_cache["ts"] = orig_ts
+
+
+def test_metamodel_aliases_prefixed_tiers_precedence_and_tier_map():
+    # Synonyms & tier: prefix
+    assert hd.canonical_tier("heavy") == "heavy"
+    assert hd.canonical_tier("flagship") == "heavy"
+    assert hd.canonical_tier("tier:large") == "heavy"
+    assert hd.canonical_tier("balanced") == "mid"
+    assert hd.canonical_tier("tier mid") == "mid"
+    assert hd.canonical_tier("light") == "fast"
+    assert hd.canonical_tier("cheap") == "fast"
+    assert hd.canonical_tier("opus") is None
+
+    # Per-harness tier addressing (<harness>:<tier>, including provider aliases)
+    assert hd.resolve_model_spec("google:heavy") == ("agy", "gemini-4-neon-xhigh")
+    assert hd.resolve_model_spec("agy:mid") == ("agy", "gemini-4-carbon-high")
+    assert hd.resolve_model_spec("agy:fast") == ("agy", "gemini-4-hydrogen-low")
+    assert hd.resolve_model_spec("anthropic:heavy") == ("claude", "opus")
+    assert hd.resolve_model_spec("claude:mid") == ("claude", "sonnet")
+    assert hd.resolve_model_spec("claude:fast") == ("claude", "haiku")
+    h, m = hd.resolve_model_spec("openai:heavy")
+    assert h == "codex" and m.endswith("-astra")
+    h, m = hd.resolve_model_spec("codex:fast")
+    assert h == "codex" and m.endswith("-luna")
+    assert hd.resolve_model_spec("deepseek:heavy") == ("dsk", "deepseek-v4-pro")
+    assert hd.resolve_model_spec("dsk:fast") == ("dsk", "deepseek-flash")
+
+    # Custom precedence + per-tier tier_map (including cycle protection!)
+    assert hd.normalize_harness_precedence(["openai", "deepseek"]) == ("codex", "dsk", "agy", "claude")
+    assert hd.normalize_harness_precedence("anthropic > openai") == ("claude", "codex", "agy", "dsk")
+    tmap = {"fast": "dsk:flash", "heavy": "heavy", "mid": "tier:fast"}  # heavy/mid are bare-tier cycles -> ignored
+    assert hd.resolve_metamodel("fast", available=["agy", "dsk"], tier_map=tmap) == ("dsk", "deepseek-flash")
+    assert hd.resolve_metamodel("heavy", available=["agy", "dsk"], tier_map=tmap) == ("agy", "gemini-4-neon-xhigh")
+    assert hd.resolve_metamodel("mid", available=["agy", "dsk"], tier_map=tmap) == ("agy", "gemini-4-carbon-high")
+
+
+async def test_metamodel_personas_instance_overrides_and_telegram_commands():
+    saved_inst = bot.INSTANCE
+    orig_avail = hd.harness_available
+    try:
+        # Scenario A: machine with Claude + Codex + DeepSeek (no Agy), no default_model.
+        bot.INSTANCE = {}
+        hd.harness_available = lambda h: h in ("claude", "codex", "dsk")
+        assert bot.instance_default_model() == ("claude", None)
+        assert bot.Session("ava").controller.harness == "claude"
+        assert bot.Session("ava").controller.forced_model == "opus"
+        assert bot.Session("ily").controller.forced_model == "sonnet"
+        assert bot.Session("sno").controller.forced_model == "haiku"
+        assert bot.Session("jack").controller.forced_model == "haiku"
+
+        # Scenario B: same machine, but instance.json puts Codex first and maps fast -> dsk:flash.
+        bot.INSTANCE = {
+            "harness_precedence": ["codex", "claude", "dsk"],
+            "tier_map": {"fast": "dsk:flash"},
+            "default_model": "heavy",
+            "default_effort": "xhigh",
+        }
+        s_def = bot.Session("__unforced__")
+        assert s_def.controller.harness == "codex"
+        assert s_def.controller.forced_model.endswith("-astra")
+        assert s_def.controller.effort == "xhigh"
+        s_jack = bot.Session("jack")
+        assert s_jack.controller.harness == "dsk"
+        assert s_jack.controller.forced_model == "deepseek-flash"
+
+        # Explicit harness + tier:heavy in bot config pins to that harness (never leaks agy model).
+        orig_cfg = bot.bot_config
+        bot.bot_config = lambda name: {"icon": "💠", "harness": "codex", "model": "tier:heavy"} if name == "__cdx_tier__" else orig_cfg(name)
+        try:
+            s_ct = bot.Session("__cdx_tier__")
+            assert s_ct.controller.harness == "codex"
+            assert s_ct.controller.forced_model.endswith("-astra"), s_ct.controller.forced_model
+        finally:
+            bot.bot_config = orig_cfg
+
+        # Scenario C: Telegram `bot model heavy|mid|fast` routes live & notes the tier.
+        bot.INSTANCE = {}
+        hd.harness_available = lambda h: h in ("agy", "claude", "codex", "dsk")
+        s_live = bot.Session("__tier_cmd__")
+        bot.registry.sessions["__tier_cmd__"] = s_live
+        try:
+            fb1 = FakeBot()
+            assert await bot.maybe_handle_bot_command(_ctx(fb1), 1, None, "bot model heavy", session=s_live)
+            assert s_live.controller.harness == "agy"
+            assert s_live.controller.forced_model == "gemini-4-neon-xhigh"
+            assert any("tier: heavy" in s for s in fb1.sent), fb1.sent
+
+            fb2 = FakeBot()
+            assert await bot.maybe_handle_bot_command(_ctx(fb2), 1, None, "bot model fast", session=s_live)
+            assert s_live.controller.harness == "agy"
+            assert s_live.controller.forced_model == "gemini-4-hydrogen-low"
+            assert s_live.controller.effort == "low"
+            assert any("tier: fast" in s for s in fb2.sent), fb2.sent
+
+            # Carbon has no xhigh: set_effort("xhigh") aligns both forced_model and effort to high.
+            assert await bot.maybe_handle_bot_command(_ctx(FakeBot()), 1, None, "bot model mid", session=s_live)
+            assert s_live.controller.forced_model == "gemini-4-carbon-high"
+            assert await s_live.controller.set_effort("xhigh")
+            assert s_live.controller.forced_model == "gemini-4-carbon-high"
+            assert s_live.controller.effort == "high"
+        finally:
+            bot.registry.sessions.pop("__tier_cmd__", None)
+    finally:
+        bot.INSTANCE = saved_inst
+        hd.harness_available = orig_avail
+
+
+def test_harness_available_requires_both_binary_and_credentials():
+    # Verify filesystem/env credential gating with an isolated temp HOME (no real creds).
+    td = tempfile.mkdtemp(prefix="cg-avail-")
+    orig_home = os.environ.get("HOME")
+    orig_env = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")}
+    orig_res = hd.resolve_binary
+    orig_bun = hd._bundled_claude_exists
+    try:
+        os.environ["HOME"] = td
+        for k in orig_env:
+            os.environ.pop(k, None)
+        hd.resolve_binary = lambda name: f"/fake/bin/{name}"
+        hd._bundled_claude_exists = lambda: False
+
+        # Binaries present, but ZERO credentials on disk -> every harness reports unavailable!
+        for h in ("agy", "claude", "codex", "dsk"):
+            assert hd.harness_available(h) is False, h
+
+        # Add credentials one by one and confirm each flips True cleanly.
+        (pathlib.Path(td) / ".dsh").mkdir()
+        (pathlib.Path(td) / ".dsh" / ".credentials.yaml").write_text("k: v\n")
+        assert hd.harness_available("dsk") is True
+        assert hd.available_harnesses() == ["dsk"]
+
+        (pathlib.Path(td) / ".codex").mkdir()
+        (pathlib.Path(td) / ".codex" / "auth.json").write_text("{}")
+        assert hd.available_harnesses() == ["codex", "dsk"]
+
+        (pathlib.Path(td) / ".claude").mkdir()
+        (pathlib.Path(td) / ".claude" / ".credentials.json").write_text("{}")
+        assert hd.available_harnesses() == ["claude", "codex", "dsk"]
+
+        (pathlib.Path(td) / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        assert hd.available_harnesses() == ["agy", "claude", "codex", "dsk"]
+
+        # Removing `agy` binary drops it even though ~/.gemini/antigravity-cli exists.
+        hd.resolve_binary = lambda name: None if name == "agy" else f"/fake/bin/{name}"
+        assert hd.available_harnesses() == ["claude", "codex", "dsk"]
+    finally:
+        if orig_home is not None:
+            os.environ["HOME"] = orig_home
+        for k, v in orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        hd.resolve_binary = orig_res
+        hd._bundled_claude_exists = orig_bun

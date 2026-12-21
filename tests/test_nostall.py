@@ -5,19 +5,32 @@ import bot
 from tests.fakes import FakeBot, make_fake_session
 
 
-def test_guard_bot_is_haiku_low_internal_no_voice_with_config_icon():
+def test_guard_bot_is_fast_low_internal_no_voice_with_config_icon():
+    import harness_drivers as hd
     name = bot.NOSTALL_BOT
     cfg = bot.bot_config(name)
-    assert cfg["model"] == "haiku"
+    assert cfg["model"] == "fast"
     assert cfg["effort"] == "low"
     assert cfg["voiceback"] is False
     assert cfg["internal"] is True
     assert cfg["icon"] == "🪓"          # the icon lives in config, not in bot.py
-    s = bot.Session(name)
-    assert s.internal is True
-    assert s.emoji == "🪓"              # Session badge comes from its config icon
-    assert s.controller.forced_model == "haiku"
-    assert s.controller.effort == "low"
+    orig_avail = hd.harness_available
+    try:
+        hd.harness_available = lambda h: h == "agy"
+        s = bot.Session(name)
+        assert s.internal is True
+        assert s.emoji == "🪓"              # Session badge comes from its config icon
+        assert s.controller.harness == "agy"
+        assert s.controller.forced_model == "gemini-4-hydrogen-low"
+        assert s.controller.effort == "low"
+
+        hd.harness_available = lambda h: h == "claude"
+        s_cl = bot.Session(name)
+        assert s_cl.controller.harness == "claude"
+        assert s_cl.controller.forced_model == "haiku"
+        assert s_cl.controller.effort == "low"
+    finally:
+        hd.harness_available = orig_avail
 
 
 def test_bot_py_does_not_hardcode_the_icon():
