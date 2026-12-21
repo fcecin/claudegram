@@ -99,9 +99,12 @@ class FakeController:
     to serve successive turns."""
 
     def __init__(self, session_id="fakesess", model="fake-model", script=None, scripts=None,
-                 raises=None):
+                 raises=None, harness="claude"):
+        self.harness = harness
+        self.default_harness = harness
         self.session_id = session_id
         self.model = model
+        self.forced_model = None
         self.busy = False
         self.raises = raises
         self.asked: list[str] = []
@@ -163,8 +166,10 @@ class FakeController:
     async def stop(self):
         pass
 
-    async def set_model(self, model):
+    async def set_model(self, model, harness=None):
         """Record a model switch (e.g. the Fable→Opus auto-fallback) and reflect it live."""
+        if harness is not None:
+            self.harness = harness
         self.model_switches.append(model)
         self.model = model
         return True

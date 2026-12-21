@@ -65,6 +65,21 @@ from claude_driver import (
     sigkill_claude_subtree,
     summarize_tool,
 )
+from harness_drivers import (
+    MODEL_RESET,
+    MultiHarnessController,
+    agy_align_model_effort,
+    agy_cache_stale,
+    canonical_harness,
+    default_model_for_harness,
+    format_non_claude_model_sections,
+    harness_cli,
+    harness_display,
+    harness_provider,
+    refresh_agy_models,
+    resolve_binary,
+    resolve_model_spec,
+)
 
 logging.basicConfig(
     format="%(asctime)s  %(levelname)-7s  %(name)s  %(message)s",
@@ -305,8 +320,26 @@ def ensure_default_bot() -> None:
 MODEL_ALIASES = {}
 
 
+def instance_default_model() -> tuple[str, str | None]:
+    """Per-install default `(harness, model)` from instance.json `default_model`
+    (e.g. `"gemini-4-neon-xhigh"` -> `("agy", "gemini-4-neon-xhigh")`), falling back
+    to `("claude", None)` when unset or unrecognized."""
+    raw = str(INSTANCE.get("default_model") or "").strip()
+    if raw:
+        parsed = resolve_model_spec(raw)
+        if parsed is not None:
+            return parsed
+    return "claude", None
+
+
+def instance_default_effort() -> str | None:
+    """Per-install default reasoning effort from instance.json `default_effort`, or None."""
+    raw = str(INSTANCE.get("default_effort") or "").strip().lower()
+    return raw or None
+
+
 class Session:
-    """One named Claude instance behind the single Telegram bot."""
+    """One named agent instance behind the single Telegram bot."""
 
     def __init__(self, name: str):
         self.name = name
@@ -320,11 +353,38 @@ class Session:
         # `bot transcribe` overrides this in-memory (process-lived); never persisted.
         self.compute = TRANSCRIBE_PRESETS.get((self.config.get("transcribe") or "").lower())
         sf, cf = _session_files(name)
-        model = self.config.get("model")
-        self.controller = ClaudeController(str(WORK), sf, cf,
-                                           model=MODEL_ALIASES.get(model, model),
-                                           max_budget_usd=self.config.get("max_budget_usd"),
-                                           effort=self.config.get("effort"))
+        inst_harness, inst_model = instance_default_model()
+        cfg_harness = canonical_harness(self.config.get("harness"))
+        raw_model = self.config.get("model")
+        model = MODEL_ALIASES.get(raw_model, raw_model)
+        if model and not cfg_harness:
+            parsed = resolve_model_spec(str(model))
+            init_harness, init_model = parsed if parsed is not None else ("claude", model)
+        elif model and cfg_harness:
+            # Avoid double-prefixing when config already says `codex:gpt-6.3-astra`.
+            spec = str(model) if ":" in str(model) else f"{cfg_harness}:{model}"
+            parsed = resolve_model_spec(spec)
+            init_harness = cfg_harness
+            init_model = parsed[1] if parsed is not None else model
+        elif cfg_harness:
+            init_harness, init_model = cfg_harness, None
+        else:
+            init_harness, init_model = inst_harness, inst_model
+        # `bot model default` resets to this bot's configured harness/install default:
+        # explicit bot-level `harness` keeps that harness unforced; otherwise follow instance.json.
+        reset_harness = cfg_harness or inst_harness
+        reset_model = None if cfg_harness else inst_model
+        init_effort = self.config.get("effort") or instance_default_effort()
+        self.controller = MultiHarnessController(
+            str(WORK), sf, cf,
+            bot_name=name,
+            harness=init_harness,
+            model=init_model,
+            default_harness=reset_harness,
+            default_model=reset_model,
+            max_budget_usd=self.config.get("max_budget_usd"),
+            effort=init_effort,
+        )
         # per-session batching queue (mirrors the old module-level _pending* globals)
         self.pending: list[dict] = []
         self.pending_event = asyncio.Event()
@@ -536,6 +596,8 @@ _RATE_LIMIT_MARKERS = (
     "rate_limit_error",               # Anthropic API error type (HTTP 429)
     "temporarily limiting requests",  # the CLI's exact wording
     "not your usage limit",           # the CLI's exact wording (very distinctive)
+    "resource_exhausted",             # Gemini / Antigravity HTTP 429
+    "too many requests",              # standard HTTP 429 wording (Codex / DeepSeek)
 )
 
 
@@ -558,7 +620,12 @@ def is_rate_limited(text) -> bool:
 # · resets 3pm"), checked ONLY against an error result / exception, never a successful answer —
 # same discipline as is_rate_limited.
 _USAGE_LIMIT_RE = re.compile(r"you['’]ve hit your\b.*?\blimit", re.I)
-_USAGE_LIMIT_MARKERS = ("usage limit reached",)   # alternate Anthropic phrasing for the same state
+_USAGE_LIMIT_MARKERS = (
+    "usage limit reached",            # alternate Anthropic phrasing
+    "quota exceeded",                 # Codex / Agy hard quota exhaustion
+    "insufficient balance",           # DeepSeek API balance exhausted
+    "out of credits",
+)
 
 
 def is_usage_limited(text) -> bool:
@@ -637,7 +704,7 @@ async def _scrape_usage_once() -> None:
             return
         lines = (out or b"").decode("utf-8", "replace").strip().splitlines()
         data = json.loads(lines[-1]) if lines else {}
-        if data.get("session_pct") is not None and data.get("week_pct") is not None:
+        if data.get("session_pct") is not None or data.get("week_pct") is not None:
             _usage_cache = data
             log.info("usage refreshed: session=%s%% (%s) week=%s%% (%s)",
                      data.get("session_pct"), data.get("session_reset"),
@@ -735,7 +802,8 @@ async def session_worker(session) -> None:
             voiceback = voice_mode_on()
             source = "audio" if any(m["source"] == "audio" for m in batch) else "text"
             reply_to = batch[-1]["reply_to"]
-            header = "🤖 Claude is working…"
+            who = harness_display(getattr(session.controller, "harness", "claude"))
+            header = f"🤖 {who} is working…"
             if len(batch) > 1:
                 header += f" · 📨 {len(batch)} msgs"
             log.info("worker[%s]: dispatching %d message(s) to Claude", session.name, len(batch))
@@ -856,9 +924,9 @@ def selfconfig_preamble(bot_name: str | None) -> str:
     )
     return (
         f"[self-config, when asked or to manage yourself: `{HERE / 'cg-cmd'}{as_flag} <cmd>` — "
-        "effort low|medium|high|xhigh|max · model opus|sonnet|haiku|fable|default · voice on|off · "
-        "transcribe best|good|fast · cwd <path> · boink on|off (bare-poke backstop on every stop) · "
-        "park (you're done; end-state idle) · status; "
+        "effort low|medium|high|xhigh|max · model <name|default> (claude/codex/agy/dsk; 'model list') · "
+        "voice on|off · transcribe best|good|fast · cwd <path> · "
+        "boink on|off (bare-poke backstop on every stop) · park (you're done; end-state idle) · status; "
         "effect next turn. Deliver a file to the user's phone: "
         f"`{HERE / 'cg-send'} <file> [caption]`.{mail}]\n"
     )
@@ -1497,6 +1565,15 @@ def _oneline(s, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _short_sid(sid: str | None) -> str:
+    """Short 8-char display prefix for a session id, stripping a leading `session-`
+    prefix (used by dsh) so the badge shows the unique hex instead of `session-`."""
+    if not sid:
+        return ""
+    base = sid[len("session-"):] if sid.startswith("session-") else sid
+    return base[:8]
+
+
 def _blocktext(content) -> str:
     """Flatten a ToolResultBlock's content (str or list of blocks) to text."""
     if isinstance(content, str):
@@ -1517,13 +1594,18 @@ def summarize_result(name: str, content, is_error: bool):
     snippet = _oneline(_blocktext(content), 200)
     if is_error:
         return "❌ " + (snippet or f"{name or 'tool'} failed")
-    if name == "Bash":
+    low = (name or "").lower()
+    if low in ("bash", "run_command", "command_execution", "terminal"):
         return "↳ " + (snippet or "(no output)")
-    if name in ("Grep", "Glob", "WebFetch", "WebSearch"):
+    if low in ("grep", "glob", "webfetch", "websearch", "grep_search", "find_by_name",
+               "fs_search", "search_web", "read_url_content", "web_search", "web_fetch"):
         return "↳ " + (snippet or "(no results)")
-    if name in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
+    if low in ("edit", "write", "notebookedit", "multiedit", "file_change",
+               "str_replace_editor", "write_to_file", "replace_file_content",
+               "multi_replace_file_content", "sed_file"):
         return "✓ saved"
-    if name in ("Read", "TodoWrite", "Task"):
+    if low in ("read", "todowrite", "task", "view_file", "read_file", "list_dir",
+               "invoke_subagent", "subagent", "todo"):
         return None  # the action line already says enough; don't dump content
     return ("↳ " + snippet) if snippet else None
 
@@ -1760,7 +1842,12 @@ class SegmentRenderer:
         if model_reason:
             log.warning("Block reasoning: %s", model_reason)
         try:
-            await self.ctrl.interrupt()
+            # On turn-based subprocess harnesses (codex/agy/dsh), kill the process group
+            # immediately so a tripped turn cannot keep executing tools after the lock.
+            if getattr(self.ctrl, "harness", "claude") != "claude":
+                await self.ctrl.kill()
+            else:
+                await self.ctrl.interrupt()
         except Exception:
             pass
         if not self.board.sealed:
@@ -1779,7 +1866,7 @@ class SegmentRenderer:
             )
         elif kind == "session_started":
             sid = data.get("id")
-            await self.board.add(f"🧵 Resuming session {sid[:8]}" if sid else "🧵 New session")
+            await self.board.add(f"🧵 Resuming session {_short_sid(sid)}" if sid else "🧵 New session")
 
     async def handle(self, message) -> None:
         """Render one stream message. Fed for every message of this segment."""
@@ -1927,9 +2014,11 @@ class SegmentRenderer:
 
     def _summary(self, res: dict) -> str:
         ctx = res.get("_ctx_str", "")
-        usage = format_usage()  # ` · 5h N% (⟳..) · wk N% (⟳..)` from the cached scrape
+        harness = getattr(self.ctrl, "harness", "claude")
+        # 5h/week usage cache is Claude subscription quota; show it only on Claude turns.
+        usage = format_usage() if harness == "claude" else ""
         turns, secs = res.get("turns", "?"), res.get("secs", 0)
-        sid8 = (self.ctrl.session_id or "")[:8]
+        sid8 = _short_sid(self.ctrl.session_id)
         sess = f" · 🧵 {sid8}" if sid8 else ""
         probs = f" · ⚠️ {len(self.problems)} issue(s)" if self.problems else ""
         if res.get("is_error"):
@@ -2033,14 +2122,15 @@ class SegmentRenderer:
         )
 
     async def rate_limited_notice(self, attempt: int, max_retries: int, mins: int) -> None:
-        """Seal the board and tell the user we hit Anthropic throttling and will retry."""
+        """Seal the board and tell the user we hit provider throttling and will retry."""
         if not self.board.sealed:
             try:
                 await self.board.finish("⏳ rate-limited — will retry")
             except Exception:
                 pass
+        provider = harness_provider(getattr(self.ctrl, "harness", "claude"))
         await self.alert(
-            f"⏳ Anthropic is rate-limiting/overloaded (NOT your usage limit). "
+            f"⏳ {provider} is rate-limiting/overloaded (NOT your usage limit). "
             f"Retrying in {mins} min… (attempt {attempt}/{max_retries})"
         )
 
@@ -2103,23 +2193,27 @@ async def dispatch_to_claude(
     fell_back_from_fable = False   # one-shot: auto-switch off an exhausted Fable at most once per turn
     while True:
         attempt += 1
+        # Pin the concrete backend driver for this attempt so a concurrent `bot model` /
+        # `cg-cmd model` harness switch cannot mutate finalize(), _summary(), or flag
+        # consumption mid-turn.
+        drv = await ctrl.acquire_active() if isinstance(ctrl, MultiHarnessController) else ctrl
         r = SegmentRenderer(bot, chat_id, reply_to, header, user_text=user_text,
-                            voiceback=voiceback, badge=badge, controller=ctrl, session=session)
+                            voiceback=voiceback, badge=badge, controller=drv, session=session)
         await r.start()
         err = None
         try:
-            await ctrl.ask(prompt, r.handle, on_system=r.on_system)
+            await drv.ask(prompt, r.handle, on_system=r.on_system)
         except Exception as e:
             log.exception("Claude turn failed")
             err = f"{type(e).__name__}: {e}"
         else:
             res = r.result or {}
-            if ctrl.consume_interrupt_flag():
+            if drv.consume_interrupt_flag():
                 # `bot interrupt`: the turn ended by request (its ResultMessage is is_error, but
                 # that's not a crash) — close cleanly; the command already told the user.
                 await r.interrupted_close()
                 return
-            if ctrl.consume_stuck_flag():
+            if drv.consume_stuck_flag():
                 # ask()'s silence net released the turn (no stream activity, no result) —
                 # report THAT, never a fake "Done" summary.
                 await r.stuck_close()
@@ -2133,18 +2227,16 @@ async def dispatch_to_claude(
                 return
 
         # A user interrupt can also surface via the exception path — still a clean stop, not a crash.
-        if ctrl.consume_interrupt_flag():
+        if drv.consume_interrupt_flag():
             await r.interrupted_close()
             return
-        # Fable ran out of capacity (it exhausts long before Opus). This is neither transient
-        # throttling nor a subscription cap a retry can't clear — Opus has its own capacity — so
-        # auto-switch this session to Opus and retry IMMEDIATELY (no wait). One-shot: if Opus then
-        # errors too, fall through to the normal park/throttle/crash handling below (never a loop).
-        if is_fable_exhausted(err) and not fell_back_from_fable:
+        # Fable ran out of capacity (Claude-only; it exhausts long before Opus). Auto-switch
+        # this session to Opus on Claude and retry IMMEDIATELY (no wait). One-shot.
+        if getattr(drv, "harness", "claude") == "claude" and is_fable_exhausted(err) and not fell_back_from_fable:
             fell_back_from_fable = True
             log.warning("DISPATCH[%s] Fable exhausted — auto-switching to %s and retrying: %s",
                         session.name, FABLE_FALLBACK_MODEL, _oneline(err, 160))
-            await ctrl.set_model(FABLE_FALLBACK_MODEL)
+            await _set_controller_model(ctrl, FABLE_FALLBACK_MODEL, harness="claude")
             await r.fable_fallback_notice(FABLE_FALLBACK_MODEL)
             continue
         # A HARD usage limit (5h session or weekly cap) is permanent until it resets: catch it
@@ -2246,7 +2338,7 @@ async def ask_text(session, prompt: str, timeout: float = 240) -> str:
     box = {"text": ""}
 
     async def sink(msg):
-        if isinstance(msg, ResultMessage):
+        if isinstance(msg, ResultMessage) and not getattr(msg, "is_error", False):
             box["text"] = (getattr(msg, "result", "") or "").strip()
 
     try:
@@ -2678,9 +2770,9 @@ BOT_HELP = (
     "• bot kill — force-kill the Claude process (kill -9), then respawn\n"
     "• bot lock — PANIC: kill EVERY Claude session AND lock the bridge (unlock at the machine)\n"
     "• bot sleep — pause Telegram input (Claude keeps running); wake at the machine\n"
-    "• bot effort [level] — show/set reasoning effort (low|medium|high|xhigh|max)\n"
-    "• bot model [name] — show/set the model (opus|sonnet|haiku|fable|default); shows exact version\n"
-    "• bot list models — list selectable models (family aliases + exact CLI versions)\n"
+    "• bot effort [level] — show/set reasoning effort (low|medium|high|xhigh|max; codex: +ultra|persistent)\n"
+    "• bot model [name] — show/set model & harness (claude/codex/agy/dsk, alias, full id, or default)\n"
+    "• bot list models — list selectable models across Claude, Codex, Agy, and DeepSeek\n"
     "• bot cwd [path] — show/set THIS bot's working directory (each bot is independent)\n"
     "• bot transcribe [best|good|fast] — show/set voice transcription quality\n"
     "• bot context — detailed context-window usage\n"
@@ -2704,6 +2796,8 @@ BOT_HELP = (
 
 # Map spoken variants to the SDK's effort levels (voice transcription is loose).
 EFFORT_SYNONYMS = {
+    "persistent": "persistent",
+    "ultra": "ultra",
     "maximum": "max", "max": "max",
     "xhigh": "xhigh", "x high": "xhigh", "x-high": "xhigh",
     "extra high": "xhigh", "very high": "xhigh",
@@ -2711,10 +2805,6 @@ EFFORT_SYNONYMS = {
     "medium": "medium", "med": "medium", "normal": "medium",
     "low": "low", "minimum": "low", "min": "low", "minimal": "low",
 }
-
-
-VALID_MODELS = {"opus", "sonnet", "haiku", "opusplan", "fable"}
-MODEL_RESET = {"default", "none", "reset", "auto"}      # config-only (never a live command)
 
 
 def default_model():
@@ -2738,10 +2828,34 @@ def _model_family(model: str) -> str:
 
 
 def _model_label(ctrl) -> str:
-    # Family word plus the exact resolved version when known:  opus (claude-opus-5-5).
-    # The exact id is the one the SDK init message resolved to (ctrl.model).
+    # For Claude, keep the exact legacy format: `opus (claude-opus-5-5)` / `opus [default]`.
+    # For other harnesses (codex, agy, dsk), prefix with `<harness>: ` so the active backend
+    # is always unmistakable in status, sessions, and model replies.
+    harness = getattr(ctrl, "harness", "claude") or "claude"
     forced = ctrl.forced_model
     resolved = ctrl.model
+    if harness != "claude":
+        if forced:
+            exact = None
+            if harness == "agy":
+                active_drv = getattr(ctrl, "active", ctrl)
+                aligned, _ = agy_align_model_effort(
+                    forced,
+                    ctrl.get_effort() if hasattr(ctrl, "get_effort") else None,
+                    prefer_model_suffix=getattr(active_drv, "_prefer_model_suffix", False),
+                )
+                if resolved and resolved != forced:
+                    exact = resolved
+                elif aligned and aligned != forced:
+                    exact = aligned
+            elif resolved and resolved != forced:
+                exact = resolved
+            return f"{harness}: {forced} ({exact})" if exact else f"{harness}: {forced}"
+        actual = resolved or default_model_for_harness(harness)
+        if not actual:
+            return f"{harness} [default]"
+        return f"{harness}: {actual} [default]"
+
     if forced:
         fam = _model_family(forced)
         exact = None
@@ -2822,20 +2936,31 @@ def _format_model_list() -> str:
     lines = [
         "🧠 Selectable models",
         "",
-        "Family aliases — recommended, always the latest of that family:",
-        "  " + "  ".join(fams) + "  opusplan",
+        "• Claude (claude):",
+        "  aliases: " + "  ".join(fams) + "  opusplan",
     ]
     ids = _installed_model_ids()
     if ids:
-        lines += ["", "Specific versions the installed CLI knows",
-                  "(availability depends on your account):"]
         for fam in fams:
             fam_ids = [i for i in ids if _model_family(i) == fam]
             if fam_ids:
                 lines.append(f"  {fam}: " + ", ".join(fam_ids))
-    lines += ["", "Set with: bot model <alias|full-name>  "
-              "(e.g. bot model opus, bot model claude-opus-5-5, bot model default)"]
+    lines += format_non_claude_model_sections()
+    lines += [
+        "",
+        "Set with: bot model <alias|full-name|harness:model>",
+        "(e.g. bot model opus, bot model codex, bot model astra, bot model agy, "
+        "bot model neon, bot model dsk, bot model deepseek-v4-pro, bot model default)",
+    ]
     return "\n".join(lines)
+
+
+async def _set_controller_model(ctrl, model: str | None, *, harness: str | None = None) -> bool:
+    """Invoke ctrl.set_model, passing `harness=` when supported (MultiHarnessController)
+    while staying compatible with single-arg controllers (ClaudeController / FakeController)."""
+    if isinstance(ctrl, MultiHarnessController):
+        return await ctrl.set_model(model, harness=harness)
+    return await ctrl.set_model(model)
 
 
 async def _status_text(cur=None) -> str:
@@ -2852,10 +2977,11 @@ async def _status_text(cur=None) -> str:
         role = "current bot" if cur is registry.current() else "bot"
         lines.append(f"🤖 {role}: {cur.emoji} {cur.name} ({busy})")
     else:
-        lines.append(f"🤖 Claude: {busy}")
+        who = harness_display(getattr(ctrl, "harness", "claude"))
+        lines.append(f"🤖 {who}: {busy}")
     lines.append(f"🧠 model: {_model_label(ctrl)}")
     lines.append(f"⚙️ effort: {ctrl.get_effort() or 'default'}")
-    lines.append(f"🧵 session: {(sid[:8] + '…') if sid else 'new (none yet)'}")
+    lines.append(f"🧵 session: {(_short_sid(sid) + '…') if sid else 'new (none yet)'}")
     if ctx:
         lines.append(f"📊 context: {ctx['percentage']:.0f}%")
     lines.append(f"📂 cwd: {ctrl.get_cwd()}")
@@ -2928,7 +3054,7 @@ def _sessions_overview() -> str:
             continue  # internal/system bots are not part of the user-facing session list
         cur = " ← current" if name == registry.current_name else ""
         busy = "working" if s.controller.busy else "idle"
-        sid = (s.controller.session_id or "")[:8] or "new"
+        sid = _short_sid(s.controller.session_id) or "new"
         mdl = _model_label(s.controller)
         lines.append(f"{s.emoji} {s.name} · {busy} · {mdl} · 🧵 {sid} · 📂 {s.controller.get_cwd()}{cur}")
     body = "\n".join(lines)
@@ -2994,20 +3120,22 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
     if m:
         raw = m.group(1).strip().strip(" .!?,;:")
         log.info("bot command: effort %r", raw)
+        who = harness_display(getattr(ctrl, "harness", "claude"))
+        levels = ctrl.valid_efforts() if hasattr(ctrl, "valid_efforts") else VALID_EFFORTS
         if not raw:
             level_now = ctrl.get_effort() or "default"
             await reply(
-                f"⚙️ Claude effort: {level_now}\n"
-                f"Levels: {', '.join(VALID_EFFORTS)}\n"
+                f"⚙️ {who} effort: {level_now}\n"
+                f"Levels: {', '.join(levels)}\n"
                 "Set with: bot effort <level>"
             )
         else:
             level = EFFORT_SYNONYMS.get(raw.lower(), raw.lower())
             if await ctrl.set_effort(level):
-                await reply(f"⚙️ Claude effort set to: {level} (applies going forward).")
+                await reply(f"⚙️ {who} effort set to: {level} (applies going forward).")
             else:
                 await reply(
-                    f'⚙️ Unknown effort "{raw}". Use one of: {", ".join(VALID_EFFORTS)}.'
+                    f'⚙️ Unknown effort "{raw}". Use one of: {", ".join(levels)}.'
                 )
         return True
 
@@ -3015,47 +3143,77 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
     m = re.match(r"^(?:list(?:\s+models?)?|models)\s*$", rest.strip(), re.IGNORECASE)
     if m:
         log.info("bot command: list models")
+        if _app is not None and agy_cache_stale():
+            _spawn(asyncio.to_thread(refresh_agy_models), name="refresh_agy_models")
         await reply(_format_model_list())
         return True
 
-    # "bot model [name]" — show or override the model for this session (applies next turn).
+    # "bot model [name]" — show or override the model (and harness) for this session.
     m = re.match(r"^model\b\s*(.*)$", rest.strip(), re.IGNORECASE)
     if m:
         raw = m.group(1).strip().strip(" .!?,;:")
         log.info("bot command: model %r", raw)
         if not raw:
             await reply(f"🧠 Model: {_model_label(ctrl)}\n"
-                        "Set with: bot model <opus|sonnet|haiku|fable|default> "
-                        "(or 'bot list models' for exact versions)")
+                        "Set with: bot model <name|harness:model|default> "
+                        "(e.g. opus, codex, astra, agy, neon, dsk, deepseek-v4-pro; "
+                        "'bot list models' for full list)")
         else:
             name = raw.lower()
+            default_h = getattr(ctrl, "default_harness", "claude")
             if name in ("list", "models", "list models"):
+                if _app is not None and agy_cache_stale():
+                    _spawn(asyncio.to_thread(refresh_agy_models), name="refresh_agy_models")
                 await reply(_format_model_list())
             elif name in MODEL_RESET:
-                await ctrl.set_model(None)
-                await reply(f"🧠 Model → {_model_label(ctrl)} (applies going forward).")
-            elif name in VALID_MODELS or name.startswith("claude-"):
-                name = MODEL_ALIASES.get(name, name)
-                await ctrl.set_model(name)
-                await reply(f"🧠 Model set to: {_model_label(ctrl)} (applies going forward).")
+                await _set_controller_model(ctrl, None)
+                active_h = getattr(ctrl, "harness", "claude")
+                cli_bin = harness_cli(active_h) if active_h != "claude" else None
+                warn = f"\n⚠️ Heads-up: `{cli_bin}` CLI was not found on PATH." if (cli_bin and resolve_binary(cli_bin) is None) else ""
+                await reply(f"🧠 Model → {_model_label(ctrl)} (applies going forward).{warn}")
             else:
-                await reply(f'🧠 Unknown model "{raw}". Try: opus, sonnet, haiku, fable, '
-                            "default, or 'bot list models'.")
+                resolved = resolve_model_spec(
+                    raw,
+                    default_harness=default_h,
+                    claude_ids=set(_installed_model_ids()),
+                )
+                if resolved is not None:
+                    target_h, target_m = resolved
+                    if target_h == "claude" and target_m:
+                        target_m = MODEL_ALIASES.get(target_m, target_m)
+                    await _set_controller_model(ctrl, target_m, harness=target_h)
+                    cli_bin = harness_cli(target_h) if target_h != "claude" else None
+                    warn = f"\n⚠️ Heads-up: `{cli_bin}` CLI was not found on PATH." if (cli_bin and resolve_binary(cli_bin) is None) else ""
+                    await reply(f"🧠 Model set to: {_model_label(ctrl)} (applies going forward).{warn}")
+                else:
+                    await reply(
+                        f'🧠 Unknown model "{raw}". Try: opus, sonnet, haiku, fable, '
+                        "codex, astra, agy, neon, dsk, deepseek-v4-pro, default, "
+                        "or 'bot list models'."
+                    )
         return True
 
-    # "bot cwd [path]" / "bot pwd" — show or set Claude's working directory.
+    # "bot cwd [path]" / "bot pwd" — show or set the working directory.
     m = re.match(r"^(cwd|chdir|workdir|pwd)\b\s*(.*)$", rest.strip(), re.IGNORECASE)
     if m:
         verb, target = m.group(1).lower(), m.group(2).strip().strip(" '\"")
         if verb == "pwd" or not target:
             hint = "" if verb == "pwd" else "\nSet with: bot cwd <path>"
             await reply(f"📂 Working dir: {ctrl.get_cwd()}{hint}")
-        elif await ctrl.set_cwd(target):
-            who = f"{cur.emoji} {cur.name}: " if registry.multiplexing() else ""
-            await reply(f"📂 {who}Working dir → {ctrl.get_cwd()} — "
-                        "this bot's conversation moved here.")
         else:
-            await reply(f"📂 Couldn't switch to: {target}")
+            prev_cwd = ctrl.get_cwd()
+            if await ctrl.set_cwd(target):
+                who = f"{cur.emoji} {cur.name}: " if registry.multiplexing() else ""
+                active_drv = getattr(ctrl, "active", ctrl)
+                if getattr(active_drv, "resets_session_on_cwd_change", False) and ctrl.get_cwd() != prev_cwd:
+                    hname = harness_display(getattr(ctrl, "harness", "claude"))
+                    await reply(f"📂 {who}Working dir → {ctrl.get_cwd()} — "
+                                f"next turn starts a fresh {hname} session in that dir.")
+                else:
+                    await reply(f"📂 {who}Working dir → {ctrl.get_cwd()} — "
+                                "this bot's conversation moved here.")
+            else:
+                await reply(f"📂 Couldn't switch to: {target}")
         return True
 
     # "bot transcribe [best|good|fast]" — show or set THIS bot's transcription quality. Live for
@@ -3327,11 +3485,18 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
             "ignore Telegram until you press WAKE UP on the tray app at the machine."
         )
     elif action == "compact":
-        # Send a raw /compact (no guard prefix) to the session and stream the outcome.
-        await dispatch_to_claude(
-            context, cur, chat_id, reply_to, "/compact", "command",
-            raw=True, header="🗜 Compacting context…",
-        )
+        # Send a raw /compact (no guard prefix) on harnesses that support manual /compact.
+        h = getattr(ctrl, "harness", "claude")
+        if h in ("codex", "dsk"):
+            await reply(f"🗜 {harness_display(h)} manages context compaction automatically "
+                        "(manual /compact is supported on Claude and Agy).")
+        elif h == "agy" and not ctrl.session_id:
+            await reply("🗜 No active Agy session to compact yet.")
+        else:
+            await dispatch_to_claude(
+                context, cur, chat_id, reply_to, "/compact", "command",
+                raw=True, header="🗜 Compacting context…",
+            )
     elif action == "context":
         await reply(_format_context(await ctrl.context_usage()))
     elif action == "restart":
@@ -3419,10 +3584,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     if caption:
         text = (f"[The user sent an image, saved at {path}. Caption: {caption}]\n"
-                "View it with the Read tool, then respond.")
+                "View it (using your file/image tool or attachment), then respond.")
     else:
         text = (f"[The user sent an image, saved at {path}, with no caption.]\n"
-                "View it with the Read tool and respond based on our conversation context.")
+                "View it (using your file/image tool or attachment) and respond based on our conversation context.")
     target = registry.current()
     set_no_more_work(target, False)  # new work from the user re-arms the idle nudger
     target.parked = False            # ...and un-parks it
@@ -3681,7 +3846,9 @@ async def cmd_inbox_loop(application) -> None:
                     except OSError:
                         pass
                     if cmd:
-                        await _run_selfconfig(application.bot, chat, cmd)
+                        # Run off the poll loop so a mid-turn `cg-cmd model <other-harness>`
+                        # waiting for one bot's turn lock never stalls other bots' drops.
+                        _spawn(_run_selfconfig(application.bot, chat, cmd), name="selfconfig")
         except Exception:
             log.exception("cmd inbox loop error")
         await asyncio.sleep(1.0)
@@ -3923,6 +4090,8 @@ async def on_startup(application) -> None:
     # Scrape subscription 5h/week usage from `claude /usage` every 10 min → cache → DONE line.
     _spawn(usage_collector_loop(), name="usage_collector")
     log.info("usage collector started (refresh %ss via usage_worker.py)", USAGE_REFRESH_SECS)
+    # Refresh live `agy models` list off the event loop (sync fallback covers cold boot/offline).
+    _spawn(asyncio.to_thread(refresh_agy_models), name="refresh_agy_models")
 
 
 def _arm_orphan_protection() -> None:

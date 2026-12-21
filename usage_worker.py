@@ -40,23 +40,25 @@ def _hours_until(reset_str, now=None):
         return None
     now = now or datetime.datetime.now()
     s = reset_str.strip().lower()
-    m = re.search(r"([a-z]{3})\s+(\d{1,2}),?\s+(\d{1,2}):(\d{2})\s*([ap])m", s)  # dated
+    m = re.search(r"([a-z]{3})\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*([ap])m", s)  # dated
     if m:
         mon = _MONTHS.get(m.group(1))
         if not mon:
             return None
         hour = int(m.group(3)) % 12 + (12 if m.group(5) == "p" else 0)
+        minute = int(m.group(4)) if m.group(4) is not None else 0
         try:
-            dt = datetime.datetime(now.year, mon, int(m.group(2)), hour, int(m.group(4)))
+            dt = datetime.datetime(now.year, mon, int(m.group(2)), hour, minute)
         except ValueError:
             return None
         if dt <= now:
             dt = dt.replace(year=now.year + 1)
         return round((dt - now).total_seconds() / 3600, 1)
-    m = re.search(r"(\d{1,2}):(\d{2})\s*([ap])m", s)  # time-only
+    m = re.search(r"(\d{1,2})(?::(\d{2}))?\s*([ap])m", s)  # time-only
     if m:
         hour = int(m.group(1)) % 12 + (12 if m.group(3) == "p" else 0)
-        dt = now.replace(hour=hour, minute=int(m.group(2)), second=0, microsecond=0)
+        minute = int(m.group(2)) if m.group(2) is not None else 0
+        dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if dt <= now:
             dt += datetime.timedelta(days=1)
         return round((dt - now).total_seconds() / 3600, 1)
@@ -147,8 +149,8 @@ def main() -> int:
         print(json.dumps({"error": f"{type(e).__name__}: {e}"}))
         return 1
     print(json.dumps(data))
-    # success only if we actually got both numbers
-    return 0 if data.get("session_pct") is not None and data.get("week_pct") is not None else 2
+    # success only if we actually got at least one number
+    return 0 if (data.get("session_pct") is not None or data.get("week_pct") is not None) else 2
 
 
 if __name__ == "__main__":

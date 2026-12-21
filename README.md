@@ -146,7 +146,9 @@ itself and is **never sent to Claude**. Unknown ones reply
 | `bot kill` | `kill -9` the Claude process; it respawns (resuming the session) |
 | `bot lock` | PANIC: kill **every** Claude session (plus any stray CLI child) **and** lock the bridge — unlock only at the machine |
 | `bot sleep` | pause **all Telegram input** (Claude keeps running); wake only at the machine |
-| `bot effort [level]` | show, or set, reasoning effort: `low\|medium\|high\|xhigh\|max` |
+| `bot effort [level]` | show, or set, reasoning effort: `low\|medium\|high\|xhigh\|max` (Codex also supports `ultra\|persistent`) |
+| `bot model [name]` | show, or switch, model and harness: Claude (`opus\|sonnet\|haiku\|fable`), Codex (`codex\|astra\|sol\|terra\|luna\|gpt-*`), Agy (`agy\|neon\|carbon\|helium\|hydrogen\|orchestrator\|agy:claude-*`), DeepSeek (`dsk\|deepseek\|deepseek-flash\|deepseek-v4-pro`), `harness:model`, or `default` |
+| `bot list models` | list selectable models across Claude, Codex, Agy, and DeepSeek |
 | `bot cwd [path]` | show, or switch, Claude's working directory (the conversation **migrates** with you — same id) |
 | `bot context` | detailed context-window usage breakdown |
 | `bot logs [n]` | last n bridge log lines |
@@ -198,6 +200,8 @@ environment**, which leaks between installs). The token is the one exception: it
 | `allowed_user_ids` | `[]` | list of Telegram ids. **First = MASTER** (gets all notifications, must `/start` the bot); the rest are GUESTS. `[]` = answers anyone |
 | `name` / `glyph` / `color` | dir-derived | tray identity for a named copy |
 | `default_bot` | `claude` | which persona loads on startup |
+| `default_model` | unset | optional per-install default model/harness for unforced bots and `bot model default` (e.g. `"gemini-4-neon-xhigh"`, `"gpt-6.3-astra"`, `"deepseek-v4-pro"`) |
+| `default_effort` | unset | optional per-install default reasoning effort (e.g. `"xhigh"`) |
 | `whisper` | `{}` | optional `{"model":"large-v3","compute_type":"float32","language":null,"device":"cpu"}` |
 
 Per-bot model/effort/transcribe live in `bots/<name>/config.json`. Transcription quality also
@@ -210,6 +214,7 @@ flips live with `bot transcribe good|fast` (no restart).
 | `bot.py` | the bridge: Telegram ↔ transcription ↔ Claude, firewall, intrusion lock, commands, logging | yes |
 | `transcribe_worker.py` | standalone, killable whisper decoder (run as a subprocess by `bot.py`) | yes |
 | `claude_driver.py` | Claude Agent SDK wrapper (persistent session, subscription enforcement) | yes |
+| `harness_drivers.py` | multi-harness drivers (Codex, Antigravity `agy`, DeepSeek `dsh`), `MultiHarnessController`, and model resolution | yes |
 | `gui.py` | tray app: supervises `bot.py`, console, Unblock/Regress/Clear + 🛡 Intrusion Lock toggle | yes |
 | `cg-notify` | push a `[HARNESS]` message from this machine to your phone | yes |
 | `cg-inbox` | read messages you sent via `bot harness` (`--peek` / `--wait`) | yes |

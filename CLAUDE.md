@@ -14,8 +14,9 @@ install-local, gitignored `work/`.)
 > loop, obeying its security rules. Otherwise carry on as a normal dev session.
 
 ## What it is
-A private Telegram bridge that drives a persistent Claude Code instance by voice/text/images
-from a phone. Four Python files, one venv:
+A private Telegram bridge that drives persistent coding-agent CLI instances (Claude Code,
+Codex, Antigravity `agy`, and DeepSeek Harness `dsh`) by voice/text/images from a phone.
+Five Python files, one venv:
 - `gui.py` — **PySide6** system-tray app; supervises `bot.py` as a child (`QProcess`),
   shows a live console, auto-restarts on crash. Controls: Restart / Unblock / Unblock+regress /
   WAKE UP / Clear logs, and the **🛡 Intrusion Lock** on/off switch (right side). The tray app
@@ -26,6 +27,10 @@ from a phone. Four Python files, one venv:
 - `transcribe_worker.py` — standalone, **killable** faster-whisper decoder, run as a child
   process per voice message (a thread can't be killed; a process can).
 - `claude_driver.py` — `ClaudeController`: owns the Claude Agent SDK client.
+- `harness_drivers.py` — multi-harness drivers (`CodexController`, `AgyController`,
+  `DshController`), `MultiHarnessController` (stable per-session router), and unified
+  model/harness discovery & resolution. All non-Claude harnesses translate their native
+  NDJSON streams into the same SDK message types `SegmentRenderer` already consumes.
 
 (Plus one **bundled extra that is NOT part of the bridge**: `clipvoice.py` +
 `run-clipvoice.sh`, an open-mic dictation TUI that mirrors the live transcript into the
@@ -305,8 +310,37 @@ covered by `test_instance`) is the identity behind it; `gui.py` wraps it in Qt:
   (the module's `__main__`), so the shell can't drift from the code and gets `instance.json` for
   free.
 
+## Multi-harness support (Claude, Codex, Agy, DeepSeek `dsh`)
+Each `Session` owns a `MultiHarnessController` (`harness_drivers.py`) whose object identity
+never changes across switches, lazily holding one backend driver per harness:
+- **`claude`** — `ClaudeController` (Claude Agent SDK; existing `session.id` / `session.<bot>.id`).
+- **`codex`** — `CodexController`: `codex exec --json` / `codex exec resume --json` with
+  `--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check`, prompt on stdin (`-`),
+  native `-i` image attachments, models from `~/.codex/models_cache.json` (`codex`, `astra`,
+  `sol`, `terra`, `luna`, `gpt-*`), ambient default from `~/.codex/config.toml`, extra efforts
+  `ultra`/`persistent`.
+- **`agy`** — `AgyController`: `agy --no-server --dangerously-skip-permissions --input-format
+  stream-json --output-format stream-json --print=""` (`--resume <id>`), stripping parent
+  `ANTIGRAVITY_*` trajectory vars, aligning model effort suffixes with `--effort`, models from
+  `agy models` (`agy`, `neon`, `carbon`, `helium`, `hydrogen`, `orchestrator`,
+  `agy:claude-*-high`; cached with background refresh at startup and TTL refresh on list).
+- **`dsk`** (aliases `dsh`, `deepseek`) — `DshController`: `dsh --profile headless --json
+  --permission-mode danger-full-access --approval-policy never` (`--session-id <id>`, prompt on
+  stdin `-`), passing a per-turn `--patch` YAML that sets `agent-default-model` (`deepseek-flash`
+  / `deepseek-v4-pro`, effort clamped to `low|high|max`) and enables `credentials` so
+  `~/.dsh/.credentials.yaml` works even under GNOME autostart without `~/.bashrc`.
+- **Per-(bot, harness) sessions:** `claude` keeps `session.id` / `session.<bot>.id`; non-Claude
+  harnesses persist in `session.<bot>.<harness>.id`, so switching Claude → Codex → Claude
+  preserves every conversation independently. Bots can also pin `"harness"` and/or `"model"` in
+  `bots/<name>/config.json` (the harness is inferred automatically from non-Claude model names),
+  and `instance.json` accepts `"default_model"` / `"default_effort"` to set the per-install
+  default for unforced bots and `bot model default`.
+- **Binary & PATH hygiene:** `resolve_binary` locates CLIs in `~/.local/bin` and
+  `~/.nvm/versions/node/*/bin` even under GNOME autostart, and `sigkill_claude_subtree()`
+  sweeps stray `claude`/`codex`/`agy`/`dsh` CLI children on panic lock without touching helpers.
+
 ## DEPLOY (non-obvious)
-- `bot.py` / `claude_driver.py` / `transcribe_worker.py` change → restart **just the bot
+- `bot.py` / `claude_driver.py` / `harness_drivers.py` / `transcribe_worker.py` change → restart **just the bot
   child**: find its PID (`ps -eo pid,cmd | grep '[/]claudegram/bot.py'`) and `kill <pid>`; the
   tray supervisor respawns it and the session resumes (`session.id`). (`transcribe_worker.py` is
   re-read per spawn, so its changes apply on the next voice message even without a restart.)

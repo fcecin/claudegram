@@ -130,18 +130,33 @@ def sigkill_subtree(root: int | None) -> list[int]:
     return killed
 
 
+_HARNESS_BINARIES = frozenset({"claude", "codex", "agy", "dsh"})
+
+
+def _is_harness_cmd(cmd: str) -> bool:
+    """True if a child process cmdline belongs to any driven agent CLI (claude,
+    codex, agy, dsh) — inspects token basenames so repo paths like
+    `/home/u/claudegram/transcribe_worker.py` never false-match."""
+    for tok in (cmd or "").lower().split():
+        base = os.path.basename(tok).removesuffix(".js")
+        if base in _HARNESS_BINARIES:
+            return True
+    return False
+
+
 def sigkill_claude_subtree() -> list[int]:
-    """SIGKILL every 'claude' CLI child of THIS process and all their descendants. This is
-    the process-WIDE nuke (all sessions at once); a single controller must NOT use it — it
-    kills its siblings too. Used only by the PANIC paths (`bot lock` and the intrusion
-    hard-lock in bot.py), as belt-and-suspenders after the per-session kills: it catches any
-    stray CLI child no live controller tracks."""
+    """SIGKILL every driven agent CLI child (claude/codex/agy/dsh) of THIS process
+    and all their descendants. This is the process-WIDE nuke (all sessions at once);
+    a single controller must NOT use it — it kills its siblings too. Used only by
+    the PANIC paths (`bot lock` and the intrusion hard-lock in bot.py), as belt-and-
+    suspenders after the per-session kills: it catches any stray CLI child no live
+    controller tracks."""
     me = os.getpid()
     cmap = _children_map()
     killed: list[int] = []
     for child in cmap.get(me, []):
         _, cmd = _proc_ppid_cmd(child)
-        if "claude" not in cmd.lower():
+        if not _is_harness_cmd(cmd):
             continue
         killed.extend(sigkill_subtree(child))
     return killed
@@ -162,26 +177,45 @@ def force_subscription_env() -> list[str]:
 
 
 def summarize_tool(name: str, inp: dict) -> str:
-    """A short, human one-liner describing a tool call, for the activity feed."""
+    """A short, human one-liner describing a tool call, for the activity feed.
+    Covers Claude Code, Codex, Antigravity (agy), and DeepSeek Harness (dsh) tools."""
     def short(s, n=160):
         s = " ".join(str(s).split())
         return s if len(s) <= n else s[: n - 1] + "…"
 
-    if name == "Bash":
-        return f"🔧 Bash: {short(inp.get('command', ''))}"
-    if name in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
-        return f"📝 {name}: {inp.get('file_path') or inp.get('notebook_path', '')}"
-    if name == "Read":
-        return f"📖 Read: {inp.get('file_path', '')}"
-    if name == "Grep":
-        return f"🔎 Grep: {short(inp.get('pattern', ''), 80)}"
-    if name == "Glob":
-        return f"🔎 Glob: {short(inp.get('pattern', ''), 80)}"
-    if name in ("WebFetch", "WebSearch"):
-        return f"🌐 {name}: {short(inp.get('url') or inp.get('query', ''), 80)}"
-    if name == "Task":
-        return f"🤖 Subagent: {short(inp.get('description', ''), 80)}"
-    if name == "TodoWrite":
+    low = (name or "").lower()
+    if low in ("bash", "run_command", "command_execution", "terminal"):
+        cmd = inp.get("command") or inp.get("CommandLine") or inp.get("cmd") or ""
+        return f"🔧 Bash: {short(cmd)}"
+    if low in (
+        "edit", "write", "notebookedit", "multiedit", "file_change",
+        "str_replace_editor", "write_to_file", "replace_file_content",
+        "multi_replace_file_content", "sed_file",
+    ):
+        path = (
+            inp.get("file_path") or inp.get("notebook_path")
+            or inp.get("TargetFile") or inp.get("path") or ""
+        )
+        return f"📝 {name}: {path}"
+    if low in ("read", "view_file", "read_file", "list_dir"):
+        path = (
+            inp.get("file_path") or inp.get("AbsolutePath")
+            or inp.get("DirectoryPath") or inp.get("path") or ""
+        )
+        return f"📖 {name}: {path}"
+    if low in ("grep", "grep_search", "fs_search"):
+        pat = inp.get("pattern") or inp.get("Query") or inp.get("query") or ""
+        return f"🔎 {name}: {short(pat, 80)}"
+    if low in ("glob", "find_by_name"):
+        pat = inp.get("pattern") or inp.get("Pattern") or ""
+        return f"🔎 {name}: {short(pat, 80)}"
+    if low in ("webfetch", "websearch", "web_fetch", "web_search", "search_web", "read_url_content"):
+        target = inp.get("url") or inp.get("Url") or inp.get("query") or inp.get("Query") or ""
+        return f"🌐 {name}: {short(target, 80)}"
+    if low in ("task", "invoke_subagent", "subagent"):
+        desc = inp.get("description") or inp.get("Role") or inp.get("Prompt") or ""
+        return f"🤖 Subagent: {short(desc, 80)}"
+    if low in ("todowrite", "todo"):
         return "🗒 Updating todo list"
     return f"⚙️ {name}"
 
@@ -211,6 +245,11 @@ def _migrate_session(session_id: str, old_cwd: str, new_cwd: str) -> None:
 
 class ClaudeController:
     """A long-lived, multi-turn Claude Code session that resumes across restarts."""
+
+    harness = "claude"
+
+    def valid_efforts(self) -> tuple[str, ...]:
+        return VALID_EFFORTS
 
     def __init__(self, cwd: str, session_file: str, cwd_file: str | None = None,
                  model: str | None = None, max_budget_usd: float | None = None,
