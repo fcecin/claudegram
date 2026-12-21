@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-claudegram — a private Telegram bridge that drives persistent Claude Code instance(s)
-from your phone. Voice notes (transcribed locally with faster-whisper), text, images,
-and documents go in; Claude's live activity and answers stream back into the chat.
+claudegram — a private Telegram bridge that drives persistent coding-agent instances
+(Claude Code, Codex, Antigravity `agy`, and DeepSeek Harness `dsh`) from your phone.
+Voice notes (transcribed locally with faster-whisper), text, images, and documents go
+in; the agent's live activity and answers stream back into the chat.
 
 This process is the bridge only: Telegram I/O, the firewall + intrusion lock, the `bot`
 commands, rendering, the watchdogs, and the IPC channels. The tray app (gui.py)
 supervises it; transcription runs in a killable subprocess (transcribe_worker.py); each
-Claude session is owned by a claude_driver.ClaudeController.
+session is owned by a harness_drivers.MultiHarnessController (delegating to
+claude_driver.ClaudeController, CodexController, AgyController, or DshController).
 
 Configuration lives in FILES next to this script — never the environment:
     token.txt        the bot token from @BotFather (chmod 600)
     instance.json    per-install config: "allowed_user_ids" (first id = MASTER, rest =
                      guests), install identity ("name"/"color"/"glyph"), optional
-                     "whisper" {model, device, language}, "default_bot", "resend_from",
-                     "allow_cron", "kokoro_model_dir"
+                     "whisper" {model, device, language}, "default_bot", "default_model",
+                     "default_effort", "resend_from", "allow_cron", "kokoro_model_dir"
     bots/<name>/     the bot roster (config.json + optional main.md per bot)
 """
 
@@ -806,7 +808,7 @@ async def session_worker(session) -> None:
             header = f"🤖 {who} is working…"
             if len(batch) > 1:
                 header += f" · 📨 {len(batch)} msgs"
-            log.info("worker[%s]: dispatching %d message(s) to Claude", session.name, len(batch))
+            log.info("worker[%s]: dispatching %d message(s) to %s", session.name, len(batch), who)
             await dispatch_to_claude(ctx, session, chat_id, reply_to, combined, source,
                                      header=header, voiceback=voiceback)
         except asyncio.CancelledError:
@@ -1210,7 +1212,7 @@ async def handle_intrusion(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     try:
         sigkill_claude_subtree()  # belt-and-suspenders: strays no live controller tracks
     except Exception:
-        log.exception("intrusion: stray-claude sweep failed")
+        log.exception("intrusion: stray-harness sweep failed")
     engage_block(reason)
     master = _master()  # alert only the MASTER — the bot can still send while locked
     if master is not None:
@@ -1220,7 +1222,7 @@ async def handle_intrusion(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 "🚨 LOCKED — someone who isn't you tried to use the bot.\n"
                 f"From: id {uid} {name}{uname}\n"
                 f"Sent: “{_oneline(content, 200)}”\n\n"
-                "Claude was killed and the bridge is hard-locked. "
+                "Every agent session was killed and the bridge is hard-locked. "
                 "Unlock at the tray on the machine."
             )
             mark_sent()
@@ -1263,14 +1265,14 @@ def sentinel_tripped(text: str) -> bool:
 # --- Telegram handlers --------------------------------------------------------
 
 WELCOME = (
-    "🤖 I bridge your voice/text to a Claude Code instance running in "
-    f"{WORK} on this machine. The conversation persists across restarts.\n\n"
+    "🤖 I bridge your voice/text to a coding agent (Claude, Codex, Agy, or DeepSeek) "
+    f"running in {WORK} on this machine. The conversation persists across restarts.\n\n"
     "• Voice → transcribed locally, echoed back so you see what I heard, then "
-    "sent to Claude.\n"
-    "• I stream what Claude does (commands, file edits, compaction) and its "
+    "sent to the agent.\n"
+    "• I stream what the agent does (commands, file edits, compaction) and its "
     "final answer.\n\n"
-    'Start a message with "bot" to control me instead of Claude:\n'
-    "• bot new — fresh conversation · bot stop — interrupt · bot status\n"
+    'Start a message with "bot" to control me instead of the agent:\n'
+    "• bot new — fresh conversation · bot stop — interrupt · bot model — switch model/harness · bot status\n"
     "(slash versions also work: /new /stop /status)"
 )
 
@@ -1854,7 +1856,8 @@ class SegmentRenderer:
             await self.board.finish("🛑 HACKING ATTEMPT BLOCKED — bridge locked")
         msg = BLOCKED_MSG
         if model_reason:
-            msg += f"\n\nClaude's reason: {_oneline(model_reason, 400)}"
+            who = harness_display(getattr(self.ctrl, "harness", "claude"))
+            msg += f"\n\n{who}'s reason: {_oneline(model_reason, 400)}"
         await self.alert(msg)
 
     async def on_system(self, kind: str, data: dict) -> None:
@@ -1982,7 +1985,8 @@ class SegmentRenderer:
             self.session.nostall_cleared = False        # new output — let the guard review again
         if NO_MORE_WORK_MARKER in answer:
             set_no_more_work(self.session, True)
-            log.info("watchdog: Claude declared NO MORE WORK — idle nudging paused")
+            who = harness_display(getattr(self.ctrl, "harness", "claude"))
+            log.info("watchdog: %s declared NO MORE WORK — idle nudging paused", who)
         if self.voiceback:
             await self._finalize_voiceback(res, final)
             return
@@ -2166,14 +2170,17 @@ class SegmentRenderer:
 
 async def dispatch_to_claude(
     context, session, chat_id, reply_to, user_text: str, source: str,
-    raw: bool = False, header: str = "🤖 Claude is working…", voiceback: bool = False,
+    raw: bool = False, header: str | None = None, voiceback: bool = False,
 ) -> None:
-    """Drive ONE user turn for a SPECIFIC session. The continuous reader feeds messages to
-    the renderer; we return when this turn ends. Claude's later self-started turns (a shell
-    landed) are rendered by that session's SpontaneousRelay, so they reach the phone."""
+    """Drive ONE user turn for a SPECIFIC session. The active harness driver feeds messages to
+    the renderer; we return when this turn ends. Self-started turns (when a background shell
+    lands on Claude) are rendered by that session's SpontaneousRelay, so they reach the phone."""
     bot = context.bot
     ctrl = session.controller
     badge = registry.badge(session)
+    if header is None:
+        who = harness_display(getattr(ctrl, "harness", "claude"))
+        header = f"🤖 {who} is working…"
     if session.config.get("voiceback") is False:
         voiceback = False  # this bot opts out of voiceback (e.g. an image-only bot)
     log.info("DISPATCH[%s] start chat=%s source=%s busy=%s voiceback=%s len=%d",
@@ -2204,7 +2211,7 @@ async def dispatch_to_claude(
         try:
             await drv.ask(prompt, r.handle, on_system=r.on_system)
         except Exception as e:
-            log.exception("Claude turn failed")
+            log.exception("%s turn failed", harness_display(getattr(drv, "harness", "claude")))
             err = f"{type(e).__name__}: {e}"
         else:
             res = r.result or {}
@@ -2375,9 +2382,10 @@ class SpontaneousRelay:
             if chat is None:
                 return
             badge = registry.badge(self.session)
+            who = harness_display(getattr(self.session.controller, "harness", "claude"))
             self.cur = SegmentRenderer(
                 self.app.bot, chat, None,
-                badge + "🔔 Claude picked back up (a background task landed)…",
+                badge + f"🔔 {who} picked back up (a background task landed)…",
                 badge=badge, controller=self.session.controller, session=self.session,
             )
             await self.cur.start()
@@ -2630,37 +2638,39 @@ class Watchdog:
         return False
 
     async def _nudge_idle_shells(self):
-        """×IDLE_SHELLS_NUDGE_AT quiet ticks idle with shells still running: ask Claude to
+        """×IDLE_SHELLS_NUDGE_AT quiet ticks idle with shells still running: ask the agent to
         continue, check for stuck shells, or clean up. Goes through the normal queue so the
         reply reaches the phone."""
-        log.warning("watchdog[%s]: idle+shells ×%d — auto-nudging Claude",
-                    self.session.name, IDLE_SHELLS_NUDGE_AT)
+        who = harness_display(getattr(self.session.controller, "harness", "claude"))
+        log.warning("watchdog[%s]: idle+shells ×%d — auto-nudging %s",
+                    self.session.name, IDLE_SHELLS_NUDGE_AT, who)
         chat = self._chat()
         if chat is None:
             return
         try:
             await self.app.bot.send_message(
                 chat, registry.badge(self.session) + "🐕 Idle a long time with shells still "
-                "running — nudging Claude to continue, check for stuck shells, or clean up.")
+                f"running — nudging {who} to continue, check for stuck shells, or clean up.")
             mark_sent()
         except Exception:
             log.exception("nudge notice failed")
         enqueue_for_claude(self.session, chat, None, IDLE_SHELLS_NUDGE, "text")
 
     async def _nudge_idle_no_shells(self):
-        """×IDLE_NO_SHELLS_NUDGE_AT quiet ticks idle with NOTHING running: ask Claude to
+        """×IDLE_NO_SHELLS_NUDGE_AT quiet ticks idle with NOTHING running: ask the agent to
         continue or declare done (the uppercase NO MORE WORK marker anywhere in its reply).
-        Goes through the normal queue so the reply reaches the phone; if Claude declares
+        Goes through the normal queue so the reply reaches the phone; if it declares
         done, finalize() pauses these nudges until you send work."""
-        log.warning("watchdog[%s]: idle+no-shells ×%d — nudging Claude (continue or NO MORE WORK)",
-                    self.session.name, IDLE_NO_SHELLS_NUDGE_AT)
+        who = harness_display(getattr(self.session.controller, "harness", "claude"))
+        log.warning("watchdog[%s]: idle+no-shells ×%d — nudging %s (continue or NO MORE WORK)",
+                    self.session.name, IDLE_NO_SHELLS_NUDGE_AT, who)
         chat = self._chat()
         if chat is None:
             return
         try:
             await self.app.bot.send_message(
                 chat, registry.badge(self.session) + "🐕 Idle a while with nothing running — "
-                "nudging Claude to continue or declare it's out of work.")
+                f"nudging {who} to continue or declare it's out of work.")
             mark_sent()
         except Exception:
             log.exception("idle-no-shells nudge notice failed")
@@ -2736,7 +2746,7 @@ def classify_bot_command(rest: str):
         return "interrupt"
     if norm in ("stop", "cancel", "abort", "halt", "stop it"):
         return "stop"
-    if norm in ("kill", "kill -9", "force kill", "force stop", "die", "kill claude"):
+    if norm in ("kill", "kill -9", "force kill", "force stop", "die", "kill claude", "kill agent"):
         return "kill"
     if norm in ("lock", "lockdown", "lock down", "panic", "emergency"):
         return "lock"
@@ -2762,14 +2772,14 @@ def classify_bot_command(rest: str):
 
 BOT_HELP = (
     '🤖 "bot" commands — say or type, starting with the word "bot":\n'
-    "• bot new / bot clear — fresh conversation (clears Claude's context)\n"
-    "• bot compact — compact the conversation (summarize to free context)\n"
+    "• bot new / bot clear — fresh conversation (clears the active session's context)\n"
+    "• bot compact — compact the conversation (summarize to free context; Claude & Agy)\n"
     "• bot interrupt / bot int — Esc/Ctrl-C: stop the current turn, KEEP background shells running\n"
     "• bot stop — interrupt + reset the connection (drops background work); session resumes\n"
-    "• bot drop — discard messages queued but not yet sent to Claude\n"
-    "• bot kill — force-kill the Claude process (kill -9), then respawn\n"
-    "• bot lock — PANIC: kill EVERY Claude session AND lock the bridge (unlock at the machine)\n"
-    "• bot sleep — pause Telegram input (Claude keeps running); wake at the machine\n"
+    "• bot drop — discard messages queued but not yet sent to the agent\n"
+    "• bot kill — force-kill the agent process (kill -9), then respawn\n"
+    "• bot lock — PANIC: kill EVERY agent session AND lock the bridge (unlock at the machine)\n"
+    "• bot sleep — pause Telegram input (active sessions keep running); wake at the machine\n"
     "• bot effort [level] — show/set reasoning effort (low|medium|high|xhigh|max; codex: +ultra|persistent)\n"
     "• bot model [name] — show/set model & harness (claude/codex/agy/dsk, alias, full id, or default)\n"
     "• bot list models — list selectable models across Claude, Codex, Agy, and DeepSeek\n"
@@ -2779,19 +2789,19 @@ BOT_HELP = (
     "• bot logs [n] — last n bridge log lines\n"
     "• bot issues — list & clear recent tool errors\n"
     "• bot restart — restart the bridge process\n"
-    "• bot echo <text> — echo text back (not sent to Claude)\n"
+    "• bot echo <text> — echo text back (not sent to the agent)\n"
     "• bot voice [on|off] — spoken replies for EVERYTHING (toggle)\n"
     "• bot nostall [on|off] — anti-stall guard: forces idle bots back to work if they stall\n"
     "• bot boink [on|off] — dumb backstop: pokes a bare BOINK every time a bot stops\n"
     "• bot park — force THIS bot into intentional end-state idle (no nudging, no anti-stall)\n"
     "• bot harness <text> (or bot h) — message the AI working on this machine\n"
-    "• bot status — bridge, effort, session & context\n"
+    "• bot status — bridge, model, effort, session & context\n"
     "• bot session — current session id\n"
     "• bot sessions — list parallel sessions (multiplexing)\n"
-    "• bot select <name> — switch to / create a parallel Claude (names: bot sessions)\n"
+    "• bot select <name> — switch to / create a parallel bot session (names: bot sessions)\n"
     "• bot end <name> — tear down a parallel session\n"
     "• bot help — this list\n"
-    'Anything not starting with "bot" is sent to Claude.'
+    'Anything not starting with "bot" is sent to the active agent.'
 )
 
 # Map spoken variants to the SDK's effort levels (voice transcription is loose).
@@ -3341,7 +3351,8 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
     if re.match(r"^park\b", rest.strip(), re.IGNORECASE):
         cur.parked = True
         log.info("bot command: park -> %s", cur.name)
-        who = f"{cur.emoji} {cur.name}" if registry.multiplexing() else "Claude"
+        who = (f"{cur.emoji} {cur.name}" if registry.multiplexing()
+               else harness_display(getattr(ctrl, "harness", "claude")))
         await reply(f"🅿️ Parked {who} — end-state idle, no nudging and no anti-stall policing. "
                     "Send it anything to wake it up.")
         return True
@@ -3386,7 +3397,7 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
         raw = m.group(1).strip()
         name = resolve_session_name(raw)
         if not raw:
-            await reply("Usage: bot end <name> — tears down a parallel session (kills its Claude).")
+            await reply("Usage: bot end <name> — tears down a parallel session (kills its agent process).")
         elif name is None:
             await reply(f'🗑 No session matching "{raw}".')
         else:
@@ -3442,7 +3453,8 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
             await reply(badge + "⏸ Interrupted the current turn — background shells and the "
                         "session are untouched. Send your next message.")
         else:
-            await reply(badge + "⏸ Nothing to interrupt — Claude is idle.")
+            who = harness_display(getattr(ctrl, "harness", "claude"))
+            await reply(badge + f"⏸ Nothing to interrupt — {who} is idle.")
     elif action == "stop":
         await ctrl.stop()            # interrupt + clean reset (no post-interrupt wedge)
         ensure_worker(cur)           # revive the dispatcher if the interrupt killed it
@@ -3451,17 +3463,18 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
                     "session resumes on your next message.")
     elif action == "kill":
         killed = await ctrl.kill()
+        who = harness_display(getattr(ctrl, "harness", "claude"))
         if killed:
             await reply(
-                f"💀 Killed the Claude process (kill -9, pids {killed}). "
+                f"💀 Killed the {who} process (kill -9, pids {killed}). "
                 "It respawns — resuming the session — on your next message."
             )
         else:
-            await reply("💀 No running Claude process to kill. (It respawns on your next message.)")
+            await reply(f"💀 No running {who} process to kill. (It respawns on your next message.)")
     elif action == "lock":
-        # PANIC: under multiplexing "the" Claude is N of them — kill EVERY session's CLI
-        # (exactly like the intrusion hard-lock), then sweep any stray claude child no live
-        # controller tracks, then lock the bridge.
+        # PANIC: under multiplexing there may be N live sessions across harnesses — kill EVERY
+        # session's CLI (exactly like the intrusion hard-lock), sweep any stray harness child
+        # no live controller tracks, then lock the bridge.
         killed = []
         for s in list(registry.sessions.values()):
             try:
@@ -3471,17 +3484,17 @@ async def maybe_handle_bot_command(context, chat_id, reply_to, text: str, sessio
         try:
             killed += sigkill_claude_subtree()   # strays (leftovers of dead controllers)
         except Exception:
-            log.exception("lock: stray-claude sweep failed")
+            log.exception("lock: stray-harness sweep failed")
         engage_block("manual lock via 'bot lock'")
         extra = f" (killed pids {killed})" if killed else ""
         await reply(
-            f"🔒 LOCKED{extra}. Every Claude session killed and the bridge is locked. "
+            f"🔒 LOCKED{extra}. Every session killed and the bridge is locked. "
             "Unblock it from the tray app on the machine."
         )
     elif action == "sleep":
         engage_sleep()
         await reply(
-            "😴 Sleep mode engaged — no input accepted. Claude keeps running; I'll just "
+            "😴 Sleep mode engaged — no input accepted. Active sessions keep running; I'll just "
             "ignore Telegram until you press WAKE UP on the tray app at the machine."
         )
     elif action == "compact":
@@ -3810,7 +3823,7 @@ async def _run_selfconfig(bot, chat, cmd: str) -> None:
         await bot.send_message(chat, f"🔧 self-config: refused `{cmd}` — not a settable config.")
         return
     who = f"by {target.emoji} {target.name}" if target is not None else "by the bot"
-    log.info("SELFCONFIG <- claude (%s): %s", who, _oneline(cmd, 200))
+    log.info("SELFCONFIG <- agent (%s): %s", who, _oneline(cmd, 200))
     await bot.send_message(chat, f"🔧 self-config ({who}): `{cmd}`")
     try:
         await maybe_handle_bot_command(types.SimpleNamespace(bot=bot), chat, None,
@@ -4135,8 +4148,8 @@ def main() -> None:
     # allowlist is mandatory — we refuse to start open (no fail-open for code exec).
     if not ALLOWED_USER_IDS:
         raise SystemExit(
-            "Refusing to start: no allowed Telegram user ids, but this build drives a "
-            "Claude Code instance that can run commands (no fail-open). Put your Telegram "
+            "Refusing to start: no allowed Telegram user ids, but this build drives coding "
+            "agents that can run commands (no fail-open). Put your Telegram "
             'user id in instance.json next to this script: {"allowed_user_ids": [<your id>]} '
             "— the FIRST id is the master (gets notifications), any others are guests."
         )
@@ -4147,7 +4160,7 @@ def main() -> None:
     ensure_work()
     sweep_audio_tmp()
     log.info("Private mode: only user ids %s are served (first = master, rest = guests).", ALLOWED_USER_IDS)
-    log.info("Claude working dir: %s", WORK)
+    log.info("Agent working dir: %s", WORK)
     if is_blocked():
         log.warning("Starting in BLOCKED state — Unblock from the tray app to resume.")
 

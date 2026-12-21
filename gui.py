@@ -261,7 +261,7 @@ class Supervisor(QMainWindow):
         self.intrusion_btn.setCursor(Qt.PointingHandCursor)
         self.intrusion_btn.setToolTip(
             "ON: a message from any non-allowed Telegram user hard-locks the bridge "
-            "(kills Claude + locks) and alerts you. Toggle here only — never remotely.")
+            "(kills every agent session + locks) and alerts you. Toggle here only — never remotely.")
         self.intrusion_btn.clicked.connect(self.toggle_intrusion)
         tb.addWidget(self.intrusion_btn)
 
@@ -409,7 +409,7 @@ class Supervisor(QMainWindow):
         if sleeping:
             self.set_status("😴 SLEEP — Telegram input paused")
             self.append(
-                "\n[supervisor] 😴 SLEEP mode — Telegram input is paused (Claude keeps "
+                "\n[supervisor] 😴 SLEEP mode — Telegram input is paused (active sessions keep "
                 "running). Click 'WAKE UP' to resume accepting input.\n"
             )
             self.tray.showMessage(

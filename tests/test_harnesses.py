@@ -673,3 +673,45 @@ def test_usage_worker_hours_until_handles_hour_only_clocks():
     assert usage_worker._hours_until("Dec 22, 7:00pm", now=now) == 28.5
     assert usage_worker._hours_until("7pm", now=now) == 4.5
     assert usage_worker._hours_until("7:30pm", now=now) == 5.0
+
+
+async def test_user_facing_messages_reflect_active_harness_not_hardcoded_claude():
+    # Switch to Agy and verify dynamic messages name Agy (not stale 'Claude').
+    fb = FakeBot()
+    ctx = _ctx(fb)
+    assert await bot.maybe_handle_bot_command(ctx, 1, None, "bot model neon")
+    assert bot.controller.harness == "agy"
+
+    fb_int = FakeBot()
+    assert await bot.maybe_handle_bot_command(_ctx(fb_int), 1, None, "bot interrupt")
+    assert any("Agy is idle" in s for s in fb_int.sent), fb_int.sent
+
+    fb_kill = FakeBot()
+    assert await bot.maybe_handle_bot_command(_ctx(fb_kill), 1, None, "bot kill")
+    assert any("No running Agy process" in s for s in fb_kill.sent), fb_kill.sent
+
+    fb_park = FakeBot()
+    assert await bot.maybe_handle_bot_command(_ctx(fb_park), 1, None, "bot park")
+    assert any("Parked Agy" in s for s in fb_park.sent), fb_park.sent
+
+    # SpontaneousRelay header names the active harness too.
+    saved_ids = bot.ALLOWED_USER_IDS
+    bot.ALLOWED_USER_IDS = [123]
+    try:
+        from tests.fakes import FakeApp, FakeController, sys_init, stream_text, result_msg
+        app = FakeApp()
+        sess = bot.Session("claude")
+        sess.controller = FakeController(harness="agy")
+        relay = bot.SpontaneousRelay(app, sess)
+        sess.controller.set_spontaneous_handler(relay.on_message)
+        await sess.controller.push_spontaneous([
+            sys_init(), stream_text("done"), result_msg(result="done"),
+        ])
+        assert any("🔔 Agy picked back up" in s for s in app.bot.sent), app.bot.sent
+    finally:
+        bot.ALLOWED_USER_IDS = saved_ids
+
+    # Global WELCOME / BOT_HELP no longer hardcode Claude-only wording.
+    assert "Claude, Codex, Agy, or DeepSeek" in bot.WELCOME
+    assert "clears Claude's context" not in bot.BOT_HELP
+    assert "sent to Claude" not in bot.BOT_HELP

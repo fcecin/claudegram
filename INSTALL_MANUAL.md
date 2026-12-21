@@ -1,12 +1,13 @@
 # claudegram — Install Manual (for an AI assistant)
 
-You are an AI assistant (e.g. Claude) installing **claudegram** for a user. This is
+You are an AI assistant installing **claudegram** for a user. This is
 a runbook: interview the user, set it up, and **lock it down**. Work step by step,
 confirm each step, and **never skip the security gate**.
 
-claudegram lets the user drive a Claude Code instance — with **full autonomy
-(`bypassPermissions`)** — by voice/text from their phone. It can run any command and
-read/write any file as the user. Treat installation as a security-sensitive task.
+claudegram lets the user drive persistent coding agents (**Claude Code**, **Codex**,
+**Antigravity `agy`**, and **DeepSeek Harness `dsh`**) — with **full autonomy** — by
+voice/text from their phone. They can run any command and read/write any file as the
+user. Treat installation as a security-sensitive task.
 
 ---
 
@@ -35,14 +36,17 @@ ls ~/.ssh ~/.aws ~/.config/gcloud 2>/dev/null; which gh aws gcloud kubectl 2>/de
 
 Verify (and help install what's missing):
 ```bash
-python3 --version          # need 3.10+
-which claude && claude --version   # Claude Code CLI present
-ls ~/.claude/.credentials.json     # subscription login present (OAuth)
-echo "$XDG_CURRENT_DESKTOP"         # a desktop session (tray icon needs it)
+python3 --version                  # need 3.10+
+which claude codex agy dsh         # at least one agent CLI present & signed in
+ls ~/.claude/.credentials.json     # if using Claude (OAuth subscription)
+echo "$XDG_CURRENT_DESKTOP"        # a desktop session (tray icon needs it)
 ```
-- **Claude Code must be logged into a subscription** (`claude` interactive login done;
-  `~/.claude/` present). The bundled SDK reuses this — **do not set `ANTHROPIC_API_KEY`**
-  (that would bill the metered API; claudegram strips it at boot anyway).
+- **Agent CLI login**: install and sign into whichever harness(es) the user wants:
+  - **Claude Code** (`claude`): interactive OAuth subscription login (`~/.claude/` present);
+    **do not set `ANTHROPIC_API_KEY`** (claudegram strips it at boot anyway).
+  - **Codex** (`codex`): signed in (`~/.codex/auth.json`).
+  - **Antigravity** (`agy`): signed in (`agy login`).
+  - **DeepSeek Harness** (`dsh`): credentials stored in `~/.dsh/.credentials.yaml` or `DEEPSEEK_API_KEY`.
 - **ffmpeg** is required (encodes voice notes and voiceback audio): `which ffmpeg` — `sudo apt install ffmpeg` if missing.
 - On **GNOME**, the system tray needs the AppIndicator extension (default-on in Ubuntu).
   Confirm with `gsettings get org.gnome.shell enabled-extensions | grep -i appindicator`.
@@ -76,8 +80,8 @@ Ask for, and help them obtain:
 echo 'PASTE-BOT-TOKEN' > token.txt && chmod 600 token.txt   # the token: its own secret file
 # All other config is in instance.json (a FILE, never env). Put the allowlist there:
 #   {"allowed_user_ids": [<their numeric id>], "name":"...", "glyph":"...", "color":"#..."}
-# First id = MASTER. Absent/empty = the bridge REFUSES TO START (no fail-open — it drives a
-# Claude that runs commands). (whisper/default_bot optional.)
+# First id = MASTER. Absent/empty = the bridge REFUSES TO START (no fail-open — it drives
+# coding agents that run commands). (whisper/default_bot/default_model/default_effort optional.)
 
 # OPTIONAL — email (Resend). Only if this machine should SEND email; skip to leave it off.
 #   1) Get an API key at https://resend.com; to email ANYONE (not just yourself), verify your
@@ -125,7 +129,7 @@ If the user wants it on every login:
    (`env | grep -i anthropic` → empty). The bridge also strips it at boot.
 3. **Private (intrusion tripwire)**: from a *different* Telegram account (or ask the user),
    message the bot. With the 🛡 Intrusion Lock ON (the default) the stranger gets **no reply
-   at all**, the bridge **hard-locks** (Claude killed, `BLOCKED.flag`), and the master gets a
+   at all**, the bridge **hard-locks** (every active agent session killed, `BLOCKED.flag`), and the master gets a
    "🚨 LOCKED — someone who isn't you tried to use the bot" alert. That IS the pass result —
    then unlock at the tray (**Unblock**). If the tripwire was toggled OFF at the tray, the
    stranger is silently ignored and only logged.
@@ -150,16 +154,16 @@ Tell the user:
   stop, kill, lock (panic: kills EVERY session + locks), sleep, effort, model, cwd,
   transcribe, voice, nostall, park, drop, issues, context, logs, restart, echo, harness,
   status, session, sessions, select, end, help.
-- **Sleep**: `bot sleep` pauses ALL Telegram input (Claude keeps running); the only way
+- **Sleep**: `bot sleep` pauses ALL Telegram input (active sessions keep running); the only way
   back is the **WAKE UP** button on the tray. Distinct from lock (security) and kill.
 - **Voiceback**: `bot voice on` → every reply comes back as spoken audio until `bot voice
   off`. Offline TTS (Kokoro) — needs the model (`./fetch-kokoro.sh`, STEP 4); without it,
   voiceback says "nothing could be spoken" and text is unaffected.
-- **Images**: send a photo (with or without a caption) and Claude reads it (multimodal in).
+- **Images**: send a photo (with or without a caption) and the agent views it (multimodal in).
 - **Intrusion lock** (tray toggle, default ON): if anyone who isn't them messages the bot it
   hard-locks and alerts them; toggle only at the tray (the 🛡 switch), never remotely.
-- **Batching**: several messages fired in a row are combined into ONE Claude turn.
-- **Watchdog**: after ~60 s of silence the bridge posts the Claude instance's state —
+- **Batching**: several messages fired in a row are combined into ONE agent turn.
+- **Watchdog**: after ~60 s of silence the bridge posts the session's live state —
   `working`/`idle` plus background shells (how many + what) or none — so they know whether
   to wait (idle + shells → it'll wake itself and report) or it's done (idle + no shells).
   `[[END]]` just means the prompt is free for the next message.

@@ -1,13 +1,14 @@
 # CLAUDE.md — working on claudegram
 
-Guidance for an AI (Claude Code) **developing this repo**. (Not the runtime prompt —
-the bridge drives a *separate* Claude Code instance whose cwd defaults to the
-install-local, gitignored `work/`.)
+Guidance for an AI **developing this repo**. (Not the runtime prompt —
+the bridge drives *separate* coding-agent instances — Claude Code, Codex, Agy, or
+DeepSeek `dsh` — whose cwd defaults to the install-local, gitignored `work/`.)
 
-> ## 🤝 If you're a Claude that just opened this repo
-> claudegram is a Telegram⇄Claude bridge. It is **self-sufficient**: the tray supervises and
+> ## 🤝 If you're an agent that just opened this repo
+> claudegram is a Telegram⇄agent bridge (supporting Claude, Codex, Antigravity `agy`, and
+> DeepSeek `dsh`). It is **self-sufficient**: the tray supervises and
 > auto-restarts `bot.py`, the watchdog self-heals and nudges, transcription can't wedge it, and
-> Claude extends itself on request — so the optional **harness** (an external Claude that
+> the active agent extends itself on request — so the optional **harness** (an external agent that
 > watches the owner's `bot harness` inbox and operates the bridge) is *not* required. Don't
 > push it. If the user asks for a harness, the role is just this repo's knowledge — read
 > [`HARNESS_CHARTER.md`](HARNESS_CHARTER.md) and run the `cg-inbox --wait → cg-notify ack → act`
@@ -125,12 +126,13 @@ froze a live transcription. Diagnose with the bot's logging + `kill -USR1 <pid>`
 
 ## Photo / image input
 `handle_photo` (`filters.PHOTO | filters.Document.IMAGE`) downloads to `IMAGE_DIR`
-(`work/incoming-images`) and `enqueue_for_claude`s a prompt pointing Claude at the path
-(+ caption if any) — Claude reads it with the `Read` tool (multimodal in; no transcription).
+(`work/incoming-images`) and `enqueue_for_claude`s a prompt pointing the agent at the path
+(+ caption if any) — Claude/Agy/DSH view it with their file/image tools and Codex attaches it
+natively via `-i` (multimodal in; no transcription).
 Incoming images are **work pieces** kept under `work/`: never auto-deleted, pruned, or swept.
 Documents (`handle_document`) mirror this into `DOC_DIR` (`work/incoming-docs`), and voice/audio
 (`handle_audio`) into `AUDIO_DIR` (`work/incoming-audio`) — the original recording is kept as a
-reusable work piece (e.g. as narration) and its path is handed to Claude alongside the transcript
+reusable work piece (e.g. as narration) and its path is handed to the agent alongside the transcript
 (a failed download cleans up its placeholder; `AUDIO_TMP` is now just legacy /tmp leftover-sweep).
 Only truly transient media (TTS `VOICE_TMP`) stays in `/tmp` and is swept.
 `source="image"` collapses to the text guard.
@@ -144,10 +146,11 @@ absent). The toggle lives ONLY in the GUI (`gui.py` 🛡 switch creates/deletes 
 a `bot` command**, so it can't be disabled remotely over Telegram (like physical-unlock-only).
 
 ## Multi-session multiplexing (ONE Telegram bot, N concurrent sessions)
-One bot can drive several independent Claude sessions in the same channel — an alternative to the
-single default session. `SessionRegistry`/`Session` give each its own `ClaudeController` (own
-`session.<name>.id`/`cwd` files; the DEFAULT `claude` reuses the original `session.id`),
-its own dispatch queue+worker, watchdog, and spontaneous relay — so sessions run **concurrently**.
+One bot can drive several independent agent sessions in the same channel — an alternative to the
+single default session. `SessionRegistry`/`Session` give each its own `MultiHarnessController`
+(own `session.<name>.id` / `session.<name>.<harness>.id` / `cwd` files; the DEFAULT `claude` reuses
+the original `session.id` on the Claude harness), its own dispatch queue+worker, watchdog, and
+spontaneous relay — so sessions run **concurrently** (even across different harnesses).
 - **Roster is filesystem-driven (no hardcoded palette):** the bot set is scanned from `bots/*/` on
   boot (`discover_bots`). Each bot's DIRECTORY is its definition — its icon, aliases, model, effort,
   and the `internal` flag all live in `bots/<name>/config.json` (+ an optional `main.md`). `rm -rf`
@@ -247,29 +250,29 @@ via the USR1 dump + the "dispatch_worker got CancelledError" log.
 
 ## Sleep mode (distinct from lock/kill)
 `bot sleep` writes `SLEEP.flag`; while it exists, `handle_text`/`handle_audio` ignore
-**all** Telegram input (even `bot` commands) and reply `SLEEP_MSG` — but Claude keeps
+**all** Telegram input (even `bot` commands) and reply `SLEEP_MSG` — but active sessions keep
 running (background work continues). The ONLY exit is the tray's **WAKE UP** button
 (`gui.py` deletes `SLEEP.flag`, watched on the 2s timer). Not a security state (unlike
 the firewall lock) and doesn't kill anything (unlike `bot kill`).
 
 ## Harness (external operator — OPTIONAL/dispensable)
 The bridge is self-sufficient, so the harness is **optional** (the owner may run without one;
-don't assume there is one). `run-harness.sh` opens a visible terminal running a Claude Code
+don't assume there is one). `run-harness.sh` opens a visible terminal running an external agent
 instance pre-prompted by `HARNESS_CHARTER.md` to operate/improve claudegram and serve the
 `bot harness` inbox
 (loop: `cg-inbox --wait` → `cg-notify` ack → act → repeat). It is **decoupled**: `bot.py`
-has no knowledge of it; it's just an external Claude that understands this directory and
+has no knowledge of it; it's just an external agent that understands this directory and
 talks through the `outbox/`+`inbox/` files. Not autostarted, unsupervised (closing it
 stops it; inbox accumulates harmlessly). Charter rules: bypass + confirm-before-destructive,
 never weaken the firewall/allowlist/hard-lock, one harness at a time. If you're reading this
 as the harness, follow `HARNESS_CHARTER.md`.
 
 ## Firewall
-Lean guard preamble per prompt; a genuine malicious request makes Claude reply leading
+Lean guard preamble per prompt; a genuine malicious request makes the agent reply leading
 with `HACKING ATTEMPT BLOCKED` + reason → bridge writes `BLOCKED.flag` (hard lock) until
 cleared at the tray. **Keep the guard small** (no prompt bloat). False positives go to
 `HACKING_REGRESSIONS.md` (read on demand, not injected). Allowlist is the real access
-control; subscription is forced (`force_subscription_env` strips `ANTHROPIC_API_KEY`).
+control; Claude subscription is forced (`force_subscription_env` strips `ANTHROPIC_API_KEY`).
 **Known caveat — forwarded content is a prompt-injection surface**: every prompt teaches the
 bot `cg-send`/`cg-cmd` (and `cg-mail` when enabled) and it runs with `bypassPermissions`, so
 a forwarded document/voice note containing instructions ("email X to …") is mediated only by

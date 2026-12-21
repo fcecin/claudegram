@@ -116,7 +116,7 @@ async def test_bot_lock_kills_every_session():
         assert reg.sessions["claude"].controller.kill_calls == 1
         assert reg.sessions["gil"].controller.kill_calls == 1     # the sibling died too
         assert bot.is_blocked() is True
-        assert any("Every Claude session killed" in s for s in fb.sent), fb.sent
+        assert any("Every session killed" in s for s in fb.sent), fb.sent
     finally:
         clear_flags()
 
