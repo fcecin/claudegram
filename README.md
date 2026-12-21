@@ -95,9 +95,9 @@ Runs in your system tray, starts at login, locked to your Telegram account only.
   words `NO MORE WORK` (anywhere in it) the watchdog goes quiet until you send something again — so it can work autonomously through a
   task list without babysitting, yet won't pester you once it's genuinely finished. (While a
   transcription is decoding, the watchdog freezes its counters — that's work, not idleness.)
-- **Reports its own background work (Claude)**: when Claude finishes a turn with a background
+- **Reports its own background work (Claude)**: when a persistent session finishes a turn with a background
   shell still running and then **wakes itself** as the task lands, that follow-up turn is
-  relayed to your phone too (`🔔 Claude picked back up…`) — not just lost on the machine.
+  relayed to your phone too (`🔔 <Agent> picked back up…`) — not just lost on the machine.
 - **Persistent conversations**: session IDs are persisted per `(bot, harness)` and resumed
   after a reboot/crash; `bot cwd` migrates Claude conversations across directories (and
   starts a fresh session cleanly on cwd-pinned harnesses like Codex/DeepSeek). Only
